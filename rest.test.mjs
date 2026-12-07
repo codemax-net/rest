@@ -179,6 +179,38 @@ await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async fu
     });
 });	
 
+
+//
+await asyncAssertTrue('Testing PUT / can replace dataset',async function(){	
+	const oldData=JSON.stringify(colors_json);
+	const newData=JSON.stringify({
+		"x":{
+			"id" :"x",
+			"hex":"#ff0000",
+			"rgb":[255,0,0],
+			"hsl":[0,100,50]
+		}
+	});
+	const r1=await fetch( `http://localhost:3030/colors` ,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+		body	:newData
+	}).then(res=>res.text());
+	const r2=await fetch( `http://localhost:3030/colors` ,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+		body	:oldData
+	}).then(res=>res.text());
+	const r3=await fetch( `http://localhost:3030/colors` ,{
+		method	:'GET',
+		headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+	}).then(res=>res.text());
+	console.log(r1,r1==newData);
+	console.log(r2,r2==oldData);
+	return (r1==newData) && (r2==oldData) && (r3==oldData);
+});	
+
+
 //
 await asyncAssertFalse('Testing POST',async function(){	
 	const yellow={id:'yellow',hex:'#ffff00',rgb:[255,255,0],hsl:[60,100,50]};
@@ -552,6 +584,123 @@ await asyncAssertFalse('Testing array delete',async function(){
 	const res=await fetch( `http://localhost:3030/list/`).then(res=>res.json());
 	console.log(res,JSON.parse(arrayStorage.data));
 	return jpath.valueTest(array_json.filter((x,i)=>i==1))(res);
+});
+
+//
+await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
+	const description='super nice color';
+	const tstColors=JSON.parse(await storage.loadData());
+	tstColors.red.description='super nice color';
+	
+	const response=await fetch( `http://localhost:3030/colors/red/description` ,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
+		body	:description		
+	});
+	const newColors=JSON.parse(await storage.loadData());
+	return jpath.valueTest(tstColors)(newColors) || jpath.valueTest({
+        status:204,
+        location:'/colors/red/description',
+		length:jpath.either(0,null,undefined,'')
+    })({
+        status:response.status,
+        location:response.headers.get('location'),
+		length	:response.headers.get('Content-Length')
+    });
+});	
+
+
+
+//
+// Security regression tests (prototype pollution & inherited property access)
+//
+await asyncAssertFalse('Testing PUT via constructor/prototype does not pollute prototype chain',async function(){
+	const res=await fetch(`http://localhost:3030/colors/red/constructor/prototype/polluted`,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`"polluted via constructor/prototype"`
+	});
+	return ({}.polluted);
+});
+
+await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',async function(){
+	const res=await fetch(`http://localhost:3030/colors/__proto__`,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`{"polluted":"polluted via __proto__ path"}`
+	});
+	console.log(res.status,{}.polluted);
+	return ({}.polluted);
+});
+
+await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',async function(){
+	const res=await fetch(`http://localhost:3030/anydata/__proto__/polluted/marker`,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`{"polluted":"polluted via __proto__ path"}`
+	});
+	return ({}.polluted);
+});
+await asyncAssertTrue('Testing PUT with null does not pollute prototype chain',async function(){
+	const orgToString={}.toString;
+	const res=await fetch(`http://localhost:3030/anydata/constructor/prototype`,{
+		method	:'PUT',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`{"toString":null}`
+	});
+	return ({}.toString === orgToString);
+});
+
+await asyncAssertTrue('Testing PATCH with null does not pollute prototype chain',async function(){
+	const orgToString={}.toString;
+	const res=await fetch(`http://localhost:3030/colors`,{
+		method	:'PATCH',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`{"toString":null}`
+	});
+	return ({}.toString === orgToString);
+});
+
+await asyncAssertFalse('Testing POST does not pollute prototype chain',async function(){
+	const res=await fetch(`http://localhost:3030/colors`,{
+		method	:'POST',
+		headers	:{'Content-Type': 'application/json'},
+		body	:`{
+			"__proto__":{
+				"polluted":"polluted via body with __proto__"
+			},
+			"constructor":{
+				"prototype":{
+					"polluted":"polluted via body with constructor.prototype"
+				}
+			}
+		}`
+	});
+	return ({}.polluted);
+});
+
+await asyncAssertFalse('Testing MOVE does not pollute prototype chain',async function(){
+	const orgPrototype=Object.prototype;
+	const res=await fetch(`http://localhost:3030/colors/red`,{
+		method	:'MOVE',
+		headers	:{'Content-Type': 'application/json'},
+		body	:'"__proto__"'
+	});
+	return ({}.polluted);
+});
+
+await asyncAssertTrue('Testing DELETE does not pollute prototype chain',async function(){
+	const orgToString=Object.prototype.toString;
+	const res=await fetch(`http://localhost:3030/colors/toString`,{method:'DELETE'});
+	console.log(res.status);
+	return orgToString===Object.prototype.toString;
+});
+
+await asyncAssertTrue('Testing DELETE does not pollute prototype chain',async function(){
+	const orgToString=Object.prototype.toString;
+	const res=await fetch(`http://localhost:3030/colors/constructor/prototype/toString`,{method:'DELETE'});
+	console.log(res.status);
+	return orgToString===Object.prototype.toString;
 });
 
 

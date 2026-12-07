@@ -78,6 +78,10 @@ const logRequest=(req,...rest)=>{
 	console.log(...rest);
 };
 
+const HTTPError=function(code,message){
+	this.code=code;
+	this.message=message||code;
+};
 
 const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath){/**
 		Generates a REST service based on the provided file storage, data set, and validator.
@@ -122,6 +126,8 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		};
 		return !error;
 	};
+	let reloadBeforeWriteNeeded=false;
+	
 	const load=async function(){/**
 			Loads the dataset from the fileStorage assuming they are a valid JSON object
 			If the data are not valid, an error is thrown
@@ -132,6 +138,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			dataset=JSON.parse(data);
 			validate(true);
 		};
+		reloadBeforeWriteNeeded=false;
 		return dataset;
 	};
 	const save=async function(metadata=undefined){/**
@@ -155,12 +162,20 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		*/
 		console.log('recovering from error:',error.code,error.message);		
 		if(error.code==412){//precondition failed, aka the file was modified by another process
-			await load();
-			//writeStatusAndHeaders(res,412,error.message).end();
-			writeStatusAndHeaders(res,412,err412(req)).end();
+			try{
+				await load();
+				//writeStatusAndHeaders(res,412,error.message).end();
+				writeStatusAndHeaders(res,412,err412(req)).end();
+			}catch(e){
+				console.error(e);
+				dataset=backupDataset;
+				reloadBeforeWriteNeeded=true;
+				//report conflict here
+				writeStatusAndHeaders(res,412,err412(req)).end();
+			}
 		}else{//data validation conflict
 			dataset=backupDataset;
-			writeStatusAndHeaders(res,409,error.message).end();
+			writeStatusAndHeaders(res,error.code||409,error.message).end();
 		};		
 	};
 	
@@ -186,21 +201,34 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
     const reqPrefersMinimal=(req,prefer=req.get('prefer'))=>{
         return prefer && (parsePreferHeader(prefer).return=='minimal')
     };	
+	const BUILT_IN_PROTOTYPES = new Set([
+	  Object, Array, Function, String, Number, Boolean, Date, Symbol
+	].map(x=>x.prototype));
+	const isForbiddenDesignator=(dest)=> (typeof dest != 'object') || BUILT_IN_PROTOTYPES.has(dest);
+	
 	
 	router.get('*',async function get(req,res,next){/*
 			when no query string is provided, a single item identified solely by the url path is returned,
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
 		*/
-		await load();
+		try{
+			await load();
+		}catch(error){
+			//Maybe the datastorage is not present, in anycase we can proceed with data provided by the api initialization
+			//until there is a write operation we can treat the dataset as in its "initial" state
+			console.warn(error.message);
+		};
+		
 		const {path,query}=getPathAndQuery(req);
+		//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
 		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
 		logRequest(req,{path,query,dest});
 
-		if(!dest){
+		if((dest??null)===null){
 			writeStatusAndHeaders(res,404,'Not Found').end();
 		}else
 		if(!req.accepts('application/json')){
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
+			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'application/json'});
 			res.write('application/json');
 			res.end();
 		}else{
@@ -233,21 +261,37 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		};
 	});
 	
-	router.delete('*',async function deleteFn(req,res){/**
+	const reloadBeforeWriteNeededHandler=async(req,res,next)=>{
+		if(reloadBeforeWriteNeeded){
+			try{
+				await load();
+				next();
+			}catch(e){
+				console.error(e);
+				writeStatusAndHeaders(res,503, 'Service unavailable').end();
+				return;
+			}
+		}else{
+			next();
+		};		
+	}
+	
+	router.delete('*',reloadBeforeWriteNeededHandler,async function deleteFn(req,res){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
 			The DELETE method requests that the origin server remove the association between the target resource and its current functionality. 
 			In effect, this method is similar to the "rm" command in UNIX.
 		*/
+		
 		const {path,query}=getPathAndQuery(req);
 		let last =path.pop();
 		let part =path.slice();
 		let dest =path.reduce((root,resName,i)=>(part[i]=root) && resName && root[resName],dataset);
 		logRequest(req,{path,query,dest,last,part});
-		if(query){
+		if(query || isForbiddenDesignator(dest) ){
 			writeStatusAndHeaders(res,400, 'Bad request').end();
 			return;
 		}else
-		if(!dest){
+		if(!dest){//
 			writeStatusAndHeaders(res,404, 'Not Found').end();
 			return;
 		}else
@@ -258,7 +302,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			backup();
 			try{
 				do{
-					if(Array.isArray(dest)){
+					if(Array.isArray(dest) &&  ((+last|0)==last) ){
 						dest.splice(last,1);
 						if(dest.length){
 							break;
@@ -283,8 +327,8 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see error.message		
 		}
 	});
-    
-	router.put('*',async function put(req,res){/**
+    let putHandler=null;
+	router.put('*',reloadBeforeWriteNeededHandler,putHandler=async function put(req,res){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4 
 				The PUT method requests that the state of the target resource be created or replaced 
 				with the state defined by the representation enclosed in the request message content. 
@@ -294,16 +338,10 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		//convert the path to a designator so that we can set dest[last]=req
 		const last = path.pop();
 		//"target resource be created or replaced..." thus if root[resName] doesn't exist we created it.
-		const dest = last && path.reduce( (root,resName)=>root && resName && (root[resName]||={}),dataset);
-		//the designator is dest[last] ;-)
-		logRequest(req,{path,query,dest,last});		
-		const replaceDataset=!rootPath && !last && !dest && !query && !path.length;
+
+		const replaceDataset=!rootPath && !last && !query && !path.length;
 		if(query){
 			writeStatusAndHeaders(res,400, 'Bad request').end();
-			return;
-		}else
-		if(!dest && !replaceDataset){//404 Not Found
-			writeStatusAndHeaders(res,404, 'Not Found').end();
 		}else
 		if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
 			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
@@ -318,17 +356,31 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		}else{
 			try{
 				//console.log('PUT',{dest,last,body:req.body});
-				const statusCode=(dest && Object.hasOwn(dest,last))?200:201;			
 				backup();
 				try{
+					const dest = last && path.reduce( (root,resName)=>{
+						if(isForbiddenDesignator(root)){
+							throw new HTTPError(400,'Bad request');							
+						};
+						return  root && resName && (root[resName]||={});
+					},dataset);
+					if(!replaceDataset && isForbiddenDesignator(dest)){
+						throw new HTTPError(400,'Bad request');
+					}
+					//the designator is dest[last] ;-)					
+					const statusCode=(dest && Object.hasOwn(dest,last))?200:201;			
 					if(replaceDataset){
 						dataset=req.body;
+					}else
+					if(dest){
+						//put to null is handled in the same way (as long as the validator permits it....)
+						Object.defineProperty(dest,last,{value:req.body,enumerable: true,configurable: true,writable: true});
 					}else{
-						dest[last]=req.body;
+						throw new HTTPError(404,'Not found');
 					};
 					validate('invalid data',req);
 					await save(getMetadata(req));
-                    //rfc7240 
+                	//rfc7240 
                     if(reqPrefersMinimal(req)){
                         //send 204
                         writeStatusAndHeaders(res,204,Object.assign({
@@ -336,6 +388,9 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 								'Location'		:req.originalUrl,								
 						},lastModified.header)).end();
                     }else{//assume representation is requested
+					   if(statusCode==201){//RFC 9110 15.3.2: identify the created resource
+							res.set({'Location':req.originalUrl});
+					   };
 					   res.set(lastModified.header).status(statusCode).json(replaceDataset?dataset:dest[last]);//return dest[last] because validate might change the data
                     };
 				}catch(error){
@@ -349,7 +404,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 	});
     
     
-	router.post('*',async function post(req,res){/**
+	router.post('*',reloadBeforeWriteNeededHandler,async function post(req,res){/**
 		As defined in https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3
 		The POST method requests that the target resource process the representation enclosed in the request according to the resource's own specific semantics. 
 			...Creating a new resource that has yet to be identified by the origin server and 
@@ -361,9 +416,8 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		const {path,query}=getPathAndQuery(req);
 		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
 		logRequest(req,{path,query,dest,body:req.body});
-		if(query){
+		if(query || isForbiddenDesignator(dest)){
 			writeStatusAndHeaders(res,400, 'Bad request').end();
-			return;
 		}else
 		if(!dest){//404 Not Found
 			writeStatusAndHeaders(res,404, 'Not Found').end();
@@ -380,6 +434,10 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			return;
 		}else{
 			if(!Array.isArray(dest)){//405 Method Not Allowed
+				if(req.body===null){
+					writeStatusAndHeaders(res,409, 'The entity must have an non-null value').end();	
+					return;
+				}else
 				if(!Object.hasOwn(req.body,'id')){//409 Conflict
 					writeStatusAndHeaders(res,409, 'The entity must have an id').end();
 					return;					
@@ -397,14 +455,21 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 					let location=req.baseUrl+req.path,id;
 					if(Array.isArray(dest)){
 						id=dest.push(req.body)-1;	
-						location+='/'+id;
+						location+=id;
 					}else{
-						dest[req.body.id]=req.body;
-						location+='/'+(id=req.body.id);
+						Object.defineProperty(dest,req.body.id,{value:req.body,enumerable:true,configurable:true,writable:true});
+						location+=(id=req.body.id);
 					};
 					validate('invalid data',req);
-					await save(getMetadata(req));										
-					res.set(Object.assign({location},lastModified.header)).status(201).json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
+					await save(getMetadata(req));
+					if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
+						writeStatusAndHeaders(res,201,Object.assign({
+								'Preference-Applied':'return=minimal',
+								'Location'		:location,								
+						},lastModified.header)).end();
+					}else{
+						res.set(Object.assign({location},lastModified.header)).status(201).json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
+					}
 				}catch(error){
 					await recover(error,req,res);
 				}
@@ -417,29 +482,36 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 	
 	const patchObjectProps=(obj,props)=>{
 		for(let k in props){
-			const p=props[k],q=obj[k];
+			const p=props[k],q=Object.hasOwn(obj,k) && obj[k];
 			if(p && q && (typeof p == 'object') && (typeof q== 'object') && !Array.isArray(p)){
 				patchObjectProps(q,p);
 			}else
             if(p==null){
                 delete obj[k];
             }else{
-				obj[k]=p;
+				Object.defineProperty(obj,k,{value:p,enumerable:true,writable:true,configurable:true});
 			};
 		}
 	};
+
 	
-	router.patch('*',async function patch(req,res){/**
+	router.patch('*',reloadBeforeWriteNeededHandler,async function patch(req,res){/**
 			patches one or more items
 			when no query string is provided a single item identified solely by the url path is patched,
 				and the method returns the updated item data
 			when a query string is provided by the request it is used as filter to identify the designators
 				and the method returns the array of the afftected items data
 		*/
+		if((typeof req.body !=='object')||(req.body===null)){
+			return await putHandler(req,res);
+		};
 		const {path,query}=getPathAndQuery(req);
 		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
 		logRequest(req,{path,query,dest});
 		//console.log('dest array found:',dest && Array.isArray(dest),'dest is ',tableName,'=',dest==table);
+		if(isForbiddenDesignator(dest)){
+			writeStatusAndHeaders(res,400, 'Bad request').end();
+		}else
 		if(!dest){//404 Not Found
 			writeStatusAndHeaders(res,404, 'Not Found').end();
 		}else
@@ -459,8 +531,12 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				const items=query?Object.values(dest).filter(jpath.valueFilter(query)):null;
 				backup();
 				try{
-					if(items){//we are patching multiple of items 
-						items.forEach(item=>Object.assign(item,req.body));
+					if(items){//we are patching multiple of items (non standard)
+						console.warn('non-standard PATCH on multiple items');
+						items.forEach(item=>{
+							//Object.assign(item,req.body)
+							patchObjectProps(item,req.body);
+						});
 					}else{//we are patching the destination object
 						//Object.assign(dest,req.body);
 						patchObjectProps(dest,req.body);
@@ -487,7 +563,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			}	
 		}
 	});
-	router.move('*',async function move(req,res){/**
+	router.move('*',reloadBeforeWriteNeededHandler,async function move(req,res){/**
 			Non-standard
 				change the "id" of the resource
 			
@@ -497,6 +573,9 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		const last =path.pop();		
 		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
 		logRequest(req,{path,query,dest});
+		if(isForbiddenDesignator(dest)){
+			writeStatusAndHeaders(res,400, 'Bad request').end();
+		}else
 		if(!dest){//404 Not Found
 			writeStatusAndHeaders(res,404, 'Not Found');  
 			res.end();
@@ -512,7 +591,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		if(lastModified.validate(req,res)){
 			return;
 		}else{
-			const newId=(typeof req.body == 'string')?req.body:req.body.id;
+			const newId=(typeof req.body == 'string')?req.body:(req.body?.id);
 			if(!newId){//409 Conflict
 				writeStatusAndHeaders(res,409, 'New entity id must be specified').end();
 				return;					
@@ -530,7 +609,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			try{
 				backup();
 				try{
-					if(req.body.id){
+					if(req.body?.id){
 						dest[dest[last].id=newId]=dest[last];	
 					}else{
 						dest[newId]=dest[last];//we assume that the validator will fix the id property of the destination as needed
