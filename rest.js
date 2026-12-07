@@ -147,13 +147,19 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		knownStorageMetadata=fileStorage.metadata;
 		return dataset;
 	};
-	const save=async function(metadata=undefined){/**
+	const saveData=async function(metadata){/**
 			Attempts to save the data to the file storage.
 			*note the fileStorage is responsible to raise an error with code 412 if the file was modified by another process
 		*/
 		await fileStorage.saveData(JSON.stringify(dataset),true,metadata,knownStorageMetadata);
+	};
+	const updateAfterSave=()=>{
 		knownStorageMetadata=fileStorage.metadata;
 		lastModified.update();
+	};
+	const save=async function(metadata=undefined){
+		await saveData(metadata);
+		updateAfterSave();
 	};
 	const backup=function(){/**
 			make a structured clone of the dataset, so that we can recover in case of an error during a transaction(CRUD operation)
@@ -171,21 +177,29 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		if(error.code==412){//precondition failed, aka the file was modified by another process
 			try{
 				await load();
-				//writeStatusAndHeaders(res,412,error.message).end();
-				writeStatusAndHeaders(res,412,err412(req)).end();
 			}catch(e){
 				console.error(e);
 				reloadBeforeWriteNeeded=true;				
 				dataset=backupDataset;
 				validate(false);
-				//report conflict here
-				writeStatusAndHeaders(res,412,err412(req)).end();
 			}
+			writeStatusAndHeaders(res,412,err412(req)).end();
 		}else{//data validation conflict
 			dataset=backupDataset;
 			validate(false);//
 			writeStatusAndHeaders(res,error.code||409,error.message).end();
 		};		
+	};
+	const handleWriteError=(error,res,next)=>{
+		if(res.headersSent){
+			return next(error);
+		}
+		console.log(error);
+		try{
+			writeStatusAndHeaders(res,500,error.message).end();
+		}catch(responseError){
+			return next(responseError);
+		}
 	};
 	const sRestPathAndQuery=Symbol('rest path and query');
 	const getPathAndQuery=(req,res,next)=>{
@@ -304,7 +318,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		};		
 	}
 	
-	router.delete('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function deleteFn(req,res){/**
+	router.delete('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function deleteFn(req,res,next){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
 			The DELETE method requests that the origin server remove the association between the target resource and its current functionality. 
 			In effect, this method is similar to the "rm" command in UNIX.
@@ -345,18 +359,18 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 					last=path.pop();
 				}while((dest!=undefined) && (last!=undefined));	
 				validate('invalid data',req);				
-				await save(getMetadata(req));
-				writeStatusAndHeaders(res,204,lastModified.header).end();
+				await saveData(getMetadata(req));
 			}catch(error){
-				await recover(error,req,res);
+				return await recover(error,req,res);
 			}
+			updateAfterSave();
+			writeStatusAndHeaders(res,204,lastModified.header).end();
 		}catch(error){
-			console.log(error);
-			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see error.message		
+			handleWriteError(error,res,next);
 		}
 	});
     let putHandler=null;
-	router.put('*',getPathAndQuery,reloadBeforeWriteNeededHandler,putHandler=async function put(req,res){/**
+	router.put('*',getPathAndQuery,reloadBeforeWriteNeededHandler,putHandler=async function put(req,res,next){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4 
 				The PUT method requests that the state of the target resource be created or replaced 
 				with the state defined by the representation enclosed in the request message content. 
@@ -389,8 +403,8 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			
 			//console.log('PUT',{dest,last,body:req.body});
 			backup();
+			let statusCode=201,dest;
 			try{
-				let statusCode=201,dest=undefined;
 				if(replaceDataset){
 					dataset=req.body;
 				}else{
@@ -411,31 +425,31 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 					};
 				};
 				validate('invalid data',req);
-				await save(getMetadata(req));
-				//rfc7240 
-				if(reqPrefersMinimal(req)){
-					//send 204
-					writeStatusAndHeaders(res,204,Object.assign({
-							'Preference-Applied':'return=minimal',
-							'Location'		:req.originalUrl,								
-					},lastModified.header)).end();
-				}else{//assume representation is requested
-				   if(statusCode==201){//RFC 9110 15.3.2: identify the created resource
-						res.set({'Location':req.originalUrl});
-				   };
-				   res.set(lastModified.header).status(statusCode).json(replaceDataset?dataset:dest[last]);//return dest[last] because validate might change the data
-				};
+				await saveData(getMetadata(req));
 			}catch(error){
-				await recover(error,req,res);
+				return await recover(error,req,res);
 			}
+			updateAfterSave();
+			//rfc7240 
+			if(reqPrefersMinimal(req)){
+				//send 204
+				writeStatusAndHeaders(res,204,Object.assign({
+						'Preference-Applied':'return=minimal',
+						'Location'		:req.originalUrl,								
+				},lastModified.header)).end();
+			}else{//assume representation is requested
+			   if(statusCode==201){//RFC 9110 15.3.2: identify the created resource
+					res.set({'Location':req.originalUrl});
+			   };
+			   res.set(lastModified.header).status(statusCode).json(replaceDataset?dataset:dest[last]);//return dest[last] because validate might change the data
+			};
 		}catch(error){
-			console.log(error);
-			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
+			handleWriteError(error,res,next);
 		};
 	});
     
     
-	router.post('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function post(req,res){/**
+	router.post('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function post(req,res,next){/**
 		As defined in https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3
 		The POST method requests that the target resource process the representation enclosed in the request according to the resource's own specific semantics. 
 			...Creating a new resource that has yet to be identified by the origin server and 
@@ -482,8 +496,8 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				};
 			};					
 			backup();
-			try{//fix 2024-04-01, add location header
-				let id=undefined;
+			let id,location=null;
+			try{
 				if(Array.isArray(dest)){
 					id=dest.push(req.body)-1;	
 				}else{
@@ -492,31 +506,29 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				};
 				validate('invalid data',req);
 				
-				let location=null;
 				if(dest[id=(req.body.id??id)]===req.body){
 					location=req.baseUrl+req.path+(req.path.endsWith('/')?'':'/')+encodeURIComponent(id);
 				};
 				//console.log('B',{dest,id,body:req.body,location,entity:dest[id]},dest[id]===req.body);
 
-				await save(getMetadata(req));
-
-				if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
-					res.set(
-						Object.assign({'Preference-Applied':'return=minimal'},lastModified.header,location && {location})
-					).status(location?201:204).end();
-				}else{
-					res.set(Object.assign({},lastModified.header,location && {location})).status(location?201:204);
-					if(location){
-						res.json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
-					};
-					res.end();
-				}
+				await saveData(getMetadata(req));
 			}catch(error){
-				await recover(error,req,res);
+				return await recover(error,req,res);
+			}
+			updateAfterSave();
+			if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
+				res.set(
+					Object.assign({'Preference-Applied':'return=minimal'},lastModified.header,location && {location})
+				).status(location?201:204).end();
+			}else{
+				res.set(Object.assign({},lastModified.header,location && {location})).status(location?201:204);
+				if(location){
+					res.json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
+				};
+				res.end();
 			}
 		}catch(error){
-			console.log(error);
-			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
+			handleWriteError(error,res,next);
 		}
 	});
 	
@@ -571,7 +583,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 	};
 
 	
-	router.patch('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function patch(req,res){/**
+	router.patch('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function patch(req,res,next){/**
 			patches one or more items
 			when no query string is provided a single item identified solely by the url path is patched,
 				and the method returns the updated item data
@@ -580,7 +592,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		*/
 		try{
 			if((typeof req.body !=='object')||(req.body===null)){
-				return await putHandler(req,res);
+				return await putHandler(req,res,next);
 			};
 			const {path,query}=req[sRestPathAndQuery];
 			const dest =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
@@ -618,28 +630,28 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 					patchObjectProps(dest,req.body);
 				};
 				validate('invalid data',req);
-				await save(getMetadata(req));
-				//rfc7240 
-				if(reqPrefersMinimal(req)){
-					//send 204
-					writeStatusAndHeaders(res,204,Object.assign({
-						'Preference-Applied':'return=minimal',
-						'Location':req.originalUrl,
-					},lastModified.header)).end();
-				}else{
-					//assume representation is required
-					res.set(lastModified.header).status(200).json(items||dest);//return the affected item(s) after the patch
-				};
+				await saveData(getMetadata(req));
 			}catch(error){
-				await recover(error,req,res);
+				return await recover(error,req,res);
 			}
+			updateAfterSave();
+			//rfc7240 
+			if(reqPrefersMinimal(req)){
+				//send 204
+				writeStatusAndHeaders(res,204,Object.assign({
+					'Preference-Applied':'return=minimal',
+					'Location':req.originalUrl,
+				},lastModified.header)).end();
+			}else{
+				//assume representation is required
+				res.set(lastModified.header).status(200).json(items||dest);//return the affected item(s) after the patch
+			};
 		}catch(error){
-			console.log(error);
-			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
+			handleWriteError(error,res,next);
 		}
 	});
 	
-	router.move('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function move(req,res){/**
+	router.move('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function move(req,res,next){/**
 			Non-standard
 				change the "id" of the resource
 			
@@ -704,15 +716,14 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				dest[newId]=dest[last];
 				delete dest[last];
 				validate('invalid data',req);
-				await save(getMetadata(req));
-				res.set(lastModified.header).status(200).json(dest[newId]);
+				await saveData(getMetadata(req));
 			}catch(error){
-				await recover(error,req,res);
+				return await recover(error,req,res);
 			}
+			updateAfterSave();
+			res.set(lastModified.header).status(200).json(dest[newId]);
 		}catch(error){
-			console.log(error);
-			writeStatusAndHeaders(res,500, error.message);//we assume that authorized users can see the error.message		
-			res.end();
+			handleWriteError(error,res,next);
 		}
 	});
 	router.load=load;
