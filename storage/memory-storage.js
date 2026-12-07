@@ -26,7 +26,22 @@ module.exports=(name,data)=>({//storage
 	loadData:async function(){
 		return this.data;
 	},
-	saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
+	_generation:0,
+	saveData:async function(data,ifGenerationMatch=true,metadata=undefined,knownStorageMetadata){
+		if(ifGenerationMatch){
+			console.log({ourGeneration:this._generation,usrGeneration:knownStorageMetadata})
+		}
+		if(ifGenerationMatch && (knownStorageMetadata!==this._generation)){
+			const error={
+				code:412,
+				message:`generation miss-match, storage generation:${this._generation} vs user generation:${metadata.generation}`
+			};
+			throw error;
+		};
 		this.data=Buffer.from(data);	
+		this._generation++;
 	},
+	get metadata(){
+		return this._generation;
+	}
 });	

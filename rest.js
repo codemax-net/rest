@@ -60,6 +60,10 @@ const jpath = require('@codemax/jpath');
 	@return the response object
 */
 const writeStatusAndHeaders=(res,code,phrase,headers)=>{
+	if(res.headersSent){
+		console.warn(`can not send status code, headers are sent already`);
+		return;
+	}
 	//console.log(code,typeof phrase);
 	if(typeof phrase == 'string'){
 		headers=Object.assign({},headers,{'x-status-phrase':phrase})
@@ -127,6 +131,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		return !error;
 	};
 	let reloadBeforeWriteNeeded=false;
+	let knownStorageMetadata=fileStorage.metadata;
 	
 	const load=async function(){/**
 			Loads the dataset from the fileStorage assuming they are a valid JSON object
@@ -139,13 +144,15 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			validate(true);
 		};
 		reloadBeforeWriteNeeded=false;
+		knownStorageMetadata=fileStorage.metadata;
 		return dataset;
 	};
 	const save=async function(metadata=undefined){/**
 			Attempts to save the data to the file storage.
 			*note the fileStorage is responsible to raise an error with code 412 if the file was modified by another process
 		*/
-		await fileStorage.saveData(JSON.stringify(dataset),true,metadata);
+		await fileStorage.saveData(JSON.stringify(dataset),true,metadata,knownStorageMetadata);
+		knownStorageMetadata=fileStorage.metadata;
 		lastModified.update();
 	};
 	const backup=function(){/**
@@ -168,23 +175,34 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				writeStatusAndHeaders(res,412,err412(req)).end();
 			}catch(e){
 				console.error(e);
+				reloadBeforeWriteNeeded=true;				
 				dataset=backupDataset;
-				reloadBeforeWriteNeeded=true;
+				validate(false);
 				//report conflict here
 				writeStatusAndHeaders(res,412,err412(req)).end();
 			}
 		}else{//data validation conflict
 			dataset=backupDataset;
+			validate(false);//
 			writeStatusAndHeaders(res,error.code||409,error.message).end();
 		};		
 	};
-	
-	const getPathAndQuery=(req,temp)=>({
-		path :((rootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
-		query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(
-			temp.map(e=>[e[0], Array.isArray(e[1])?jpath.either(...e[1]): (e[1]==''?true:isNaN(e[1])||(typeof e[1]=='boolean')?e[1]:+e[1]) ])
-		)
-	});
+	const sRestPathAndQuery=Symbol('rest path and query');
+	const getPathAndQuery=(req,res,next)=>{
+		try{
+			let temp=null;
+			req[sRestPathAndQuery]={
+				path :((rootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
+				query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(
+					temp.map(e=>[e[0], Array.isArray(e[1])?jpath.either(...e[1]): (e[1]==''?true:isNaN(e[1])||(typeof e[1]=='boolean')?e[1]:+e[1]) ])
+				)
+			};
+			next();
+		}catch(e){
+			console.error(e.message);
+			writeStatusAndHeaders(res,400, 'Bad request').end();	
+		}
+	};
 	
 	const getMetadata=(req)=>{
 		const metadata={method:req.method,path:req.path,title:req.get('x-crud-title')};
@@ -201,64 +219,74 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
     const reqPrefersMinimal=(req,prefer=req.get('prefer'))=>{
         return prefer && (parsePreferHeader(prefer).return=='minimal')
     };	
-	const BUILT_IN_PROTOTYPES = new Set([
-	  Object, Array, Function, String, Number, Boolean, Date, Symbol
-	].map(x=>x.prototype));
-	const isForbiddenDesignator=(dest)=> (typeof dest != 'object') || BUILT_IN_PROTOTYPES.has(dest);
+	const safeGuardProp=(obj,prop)=>{
+		if(!obj || (typeof obj != 'object')){
+			console.warn(`obj is null or not an object!! can't continue down the path of ${prop}`);
+			return false;
+		};
+		if( ( (prop=='__proto__') || (typeof obj[prop]!='object') ) && !Object.hasOwn(obj,prop)){
+			//console.warn('\x1b[94m','safeGuardProto','\x1b[0m',{obj,prop});
+			Object.defineProperty(obj,prop,{value:undefined,enumerable: true,configurable: true,writable: true});
+		};
+		return true;
+	}
 	
-	
-	router.get('*',async function get(req,res,next){/*
+	router.get('*',getPathAndQuery,async function get(req,res,next){/*
 			when no query string is provided, a single item identified solely by the url path is returned,
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
 		*/
-		try{
-			await load();
-		}catch(error){
-			//Maybe the datastorage is not present, in anycase we can proceed with data provided by the api initialization
-			//until there is a write operation we can treat the dataset as in its "initial" state
-			console.warn(error.message);
-		};
-		
-		const {path,query}=getPathAndQuery(req);
-		//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
-		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
-		logRequest(req,{path,query,dest});
-
-		if((dest??null)===null){
-			writeStatusAndHeaders(res,404,'Not Found').end();
-		}else
-		if(!req.accepts('application/json')){
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'application/json'});
-			res.write('application/json');
-			res.end();
-		}else{
+		try{		
 			try{
-				if(fileStorage.lastModified){
-					res.set('x-original-date',fileStorage.lastModified);
-				};
-				if(req.method=='HEAD'){
-					writeStatusAndHeaders(res,200,Object.assign({'content-type':'application/json'},lastModified.header)).end();	
-				}else
-				if(reqPrefersMinimal(req)){//you never know... somebody wants to confirm the uri
-					//send 204
-					writeStatusAndHeaders(res,204,Object.assign({
-							'Preference-Applied':'return=minimal',
-							'Location'		:req.originalUrl,								
-					},lastModified.header)).end();
-				}else{
-					const ret=Array.isArray(dest)?dest.filter(x=>x!==null):dest;
-					if(query){
-						//console.log(query);
-						res.set(lastModified.header).json(Object.values(ret).filter(jpath.valueFilter(query)));
-					}else{
-						res.set(lastModified.header).json(ret);	
-					};					
-				};
+				await load();
 			}catch(error){
-				console.log(error);
-				writeStatusAndHeaders(res,500,'Internal Server Error').end();
+				//Maybe the datastorage is not present, in anycase we can proceed with data provided by the api initialization
+				//until there is a write operation we can treat the dataset as in its "initial" state
+				console.warn(error.message);
+			};
+			const {path,query}=req[sRestPathAndQuery];
+			//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
+			const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
+			logRequest(req,{path,query,dest});
+
+			if((dest??null)===null){
+				writeStatusAndHeaders(res,404,'Not Found').end();
+				return;
 			}
-		};
+			if(!req.accepts('application/json')){
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'application/json'});
+				res.write('application/json');
+				res.end();
+				return;
+			};
+			
+			if(fileStorage.lastModified){
+				res.set('x-original-date',fileStorage.lastModified);
+			};
+			if(req.method=='HEAD'){
+				writeStatusAndHeaders(res,200,Object.assign({'content-type':'application/json'},lastModified.header)).end();
+				return;
+			}
+			
+			if(reqPrefersMinimal(req)){//you never know... somebody wants to confirm the uri
+				//send 204
+				writeStatusAndHeaders(res,204,Object.assign({
+						'Preference-Applied':'return=minimal',
+						'Location'		:req.originalUrl,								
+				},lastModified.header)).end();
+				return;
+			}
+			const ret=Array.isArray(dest)?dest.filter(x=>x!==null):dest;
+			if(query){
+				//console.log(query);
+				res.set(lastModified.header).json(Object.values(ret).filter(jpath.valueFilter(query)));
+			}else{
+				res.set(lastModified.header).json(ret);	
+			};					
+
+		}catch(error){
+			console.log(error);
+			writeStatusAndHeaders(res,500,'Internal Server Error').end();
+		}		
 	});
 	
 	const reloadBeforeWriteNeededHandler=async(req,res,next)=>{
@@ -276,29 +304,29 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		};		
 	}
 	
-	router.delete('*',reloadBeforeWriteNeededHandler,async function deleteFn(req,res){/**
+	router.delete('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function deleteFn(req,res){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
 			The DELETE method requests that the origin server remove the association between the target resource and its current functionality. 
 			In effect, this method is similar to the "rm" command in UNIX.
 		*/
-		
-		const {path,query}=getPathAndQuery(req);
-		let last =path.pop();
-		let part =path.slice();
-		let dest =path.reduce((root,resName,i)=>(part[i]=root) && resName && root[resName],dataset);
-		logRequest(req,{path,query,dest,last,part});
-		if(query || isForbiddenDesignator(dest) ){
-			writeStatusAndHeaders(res,400, 'Bad request').end();
-			return;
-		}else
-		if(!dest){//
-			writeStatusAndHeaders(res,404, 'Not Found').end();
-			return;
-		}else
-		if(lastModified.validate(req,res)){
-			return;
-		};
-		try{
+		try{		
+			const {path,query}=req[sRestPathAndQuery];
+			let last =path.pop();
+			let part =path.slice();
+			//follow the path buth don't divert to the inheritance tree.... 
+			let dest =path.reduce((root,resName,i)=>(part[i]=root) && resName && Object.hasOwn(root,resName) && root[resName],dataset);
+			logRequest(req,{path,query,dest,last,part});
+			if(!dest || !Object.hasOwn(dest,last) ){//
+				writeStatusAndHeaders(res,404, 'Not Found').end();
+				return;
+			};
+			if(query){
+				writeStatusAndHeaders(res,400, 'Bad request').end();
+				return;
+			};
+			if(lastModified.validate(req,res)){
+				return;
+			};
 			backup();
 			try{
 				do{
@@ -328,83 +356,86 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		}
 	});
     let putHandler=null;
-	router.put('*',reloadBeforeWriteNeededHandler,putHandler=async function put(req,res){/**
+	router.put('*',getPathAndQuery,reloadBeforeWriteNeededHandler,putHandler=async function put(req,res){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4 
 				The PUT method requests that the state of the target resource be created or replaced 
 				with the state defined by the representation enclosed in the request message content. 
 			
 		*/
-		const {path,query}=getPathAndQuery(req);		
-		//convert the path to a designator so that we can set dest[last]=req
-		const last = path.pop();
-		//"target resource be created or replaced..." thus if root[resName] doesn't exist we created it.
+		try{
+			const {path,query}=req[sRestPathAndQuery];		
+			//convert the path to a designator so that we can set dest[last]=req
+			const last = path.pop();
+			//"target resource be created or replaced..." thus if root[resName] doesn't exist we created it.
 
-		const replaceDataset=!rootPath && !last && !query && !path.length;
-		if(query){
-			writeStatusAndHeaders(res,400, 'Bad request').end();
-		}else
-		if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
-			res.write('application/json');
-			res.end();
-		}else
-		if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
-			writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
-		}else
-		if(lastModified.validate(req,res)){
-			return;
-		}else{
-			try{
-				//console.log('PUT',{dest,last,body:req.body});
-				backup();
-				try{
-					const dest = last && path.reduce( (root,resName)=>{
-						if(isForbiddenDesignator(root)){
-							throw new HTTPError(400,'Bad request');							
-						};
-						return  root && resName && (root[resName]||={});
-					},dataset);
-					if(!replaceDataset && isForbiddenDesignator(dest)){
-						throw new HTTPError(400,'Bad request');
-					}
-					//the designator is dest[last] ;-)					
-					const statusCode=(dest && Object.hasOwn(dest,last))?200:201;			
-					if(replaceDataset){
-						dataset=req.body;
-					}else
-					if(dest){
-						//put to null is handled in the same way (as long as the validator permits it....)
-						Object.defineProperty(dest,last,{value:req.body,enumerable: true,configurable: true,writable: true});
-					}else{
-						throw new HTTPError(404,'Not found');
-					};
-					validate('invalid data',req);
-					await save(getMetadata(req));
-                	//rfc7240 
-                    if(reqPrefersMinimal(req)){
-                        //send 204
-                        writeStatusAndHeaders(res,204,Object.assign({
-								'Preference-Applied':'return=minimal',
-								'Location'		:req.originalUrl,								
-						},lastModified.header)).end();
-                    }else{//assume representation is requested
-					   if(statusCode==201){//RFC 9110 15.3.2: identify the created resource
-							res.set({'Location':req.originalUrl});
-					   };
-					   res.set(lastModified.header).status(statusCode).json(replaceDataset?dataset:dest[last]);//return dest[last] because validate might change the data
-                    };
-				}catch(error){
-					await recover(error,req,res);
-				}
-			}catch(error){
-				console.log(error);
-				writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
+			const replaceDataset=!rootPath && !last && !query && !path.length;
+			if(query){
+				writeStatusAndHeaders(res,400, 'Bad request').end();
+				return;
+			};
+			if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
+				res.write('application/json');
+				res.end();
+				return;
+			};
+			if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
+				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
+				return;
+			};
+			if(lastModified.validate(req,res)){
+				return;
 			}
+			
+			//console.log('PUT',{dest,last,body:req.body});
+			backup();
+			try{
+				let statusCode=201,dest=undefined;
+				if(replaceDataset){
+					dataset=req.body;
+				}else{
+					dest = last && path.reduce((root,resName)=>safeGuardProp(root,resName) && (root[resName]||={}),dataset);
+					if(!dest){
+						//console.warn('error path',{path,last,dataset});
+						throw new HTTPError(404,'Not found');
+					};		
+					//the designator is dest[last] ;-)					
+					if(Object.hasOwn(dest,last)){
+						//console.log('>>:::200:::',dest,last,typeof dest);
+						statusCode=200;
+						dest[last]=req.body;
+					}else{
+						safeGuardProp(dest,last);
+						//console.log('>>:::201:::',dest,last,typeof dest);
+						dest[last]=req.body;
+					};
+				};
+				validate('invalid data',req);
+				await save(getMetadata(req));
+				//rfc7240 
+				if(reqPrefersMinimal(req)){
+					//send 204
+					writeStatusAndHeaders(res,204,Object.assign({
+							'Preference-Applied':'return=minimal',
+							'Location'		:req.originalUrl,								
+					},lastModified.header)).end();
+				}else{//assume representation is requested
+				   if(statusCode==201){//RFC 9110 15.3.2: identify the created resource
+						res.set({'Location':req.originalUrl});
+				   };
+				   res.set(lastModified.header).status(statusCode).json(replaceDataset?dataset:dest[last]);//return dest[last] because validate might change the data
+				};
+			}catch(error){
+				await recover(error,req,res);
+			}
+		}catch(error){
+			console.log(error);
+			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
 		};
 	});
     
     
-	router.post('*',reloadBeforeWriteNeededHandler,async function post(req,res){/**
+	router.post('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function post(req,res){/**
 		As defined in https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3
 		The POST method requests that the target resource process the representation enclosed in the request according to the resource's own specific semantics. 
 			...Creating a new resource that has yet to be identified by the origin server and 
@@ -413,34 +444,35 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 		We expect the designator to be an array
 			If the posted item has an "id", we check it for uniquenesss before appending the item in the designator array.
 	*/
-		const {path,query}=getPathAndQuery(req);
-		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
-		logRequest(req,{path,query,dest,body:req.body});
-		if(query || isForbiddenDesignator(dest)){
-			writeStatusAndHeaders(res,400, 'Bad request').end();
-		}else
-		if(!dest){//404 Not Found
-			writeStatusAndHeaders(res,404, 'Not Found').end();
-		}else
-		if(!req.accepts('application/json')){//406 Not Acceptable
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
-			res.write('application/json');
-			res.end();
-		}else
-		if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
-			writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
-		}else
-		if(lastModified.validate(req,res)){
-			return;
-		}else{
+		try{
+			const {path,query}=req[sRestPathAndQuery];
+			const dest =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
+			logRequest(req,{path,query,dest,body:req.body});
+			if(!dest){//404 Not Found
+				writeStatusAndHeaders(res,404, 'Not Found').end();
+				return;
+			};
+			if(query){
+				writeStatusAndHeaders(res,400, 'Bad request').end();
+				return;
+			};
+			if(!req.accepts('application/json')){//406 Not Acceptable
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
+				res.write('application/json');
+				res.end();
+				return;
+			}
+			if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
+				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
+				return;
+			}
+			if(lastModified.validate(req,res)){
+				return;
+			}		
 			if(!Array.isArray(dest)){//405 Method Not Allowed
 				if(req.body===null){
 					writeStatusAndHeaders(res,409, 'The entity must have an non-null value').end();	
 					return;
-				}else
-				if(!Object.hasOwn(req.body,'id')){//409 Conflict
-					writeStatusAndHeaders(res,409, 'The entity must have an id').end();
-					return;					
 				}else
 				if(Object.hasOwn(dest,req.body.id)){//409 Conflict
 					writeStatusAndHeaders(res,409, 'A resource with this id already exists',{'content-type':'application/json'});
@@ -448,150 +480,199 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 					res.end();
 					return;	
 				};
-			};			
-			try{
-				backup();
-				try{//fix 2024-04-01, add location header
-					let location=req.baseUrl+req.path,id;
-					if(Array.isArray(dest)){
-						id=dest.push(req.body)-1;	
-						location+=id;
-					}else{
-						Object.defineProperty(dest,req.body.id,{value:req.body,enumerable:true,configurable:true,writable:true});
-						location+=(id=req.body.id);
+			};					
+			backup();
+			try{//fix 2024-04-01, add location header
+				let id=undefined;
+				if(Array.isArray(dest)){
+					id=dest.push(req.body)-1;	
+				}else{
+					Object.defineProperty(dest,req.body.id,{value:req.body,enumerable:true,configurable:true,writable:true});
+					id=req.body.id;
+				};
+				validate('invalid data',req);
+				
+				let location=null;
+				if(dest[id=(req.body.id??id)]===req.body){
+					location=req.baseUrl+req.path+(req.path.endsWith('/')?'':'/')+encodeURIComponent(id);
+				};
+				//console.log('B',{dest,id,body:req.body,location,entity:dest[id]},dest[id]===req.body);
+
+				await save(getMetadata(req));
+
+				if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
+					res.set(
+						Object.assign({'Preference-Applied':'return=minimal'},lastModified.header,location && {location})
+					).status(location?201:204).end();
+				}else{
+					res.set(Object.assign({},lastModified.header,location && {location})).status(location?201:204);
+					if(location){
+						res.json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
 					};
-					validate('invalid data',req);
-					await save(getMetadata(req));
-					if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
-						writeStatusAndHeaders(res,201,Object.assign({
-								'Preference-Applied':'return=minimal',
-								'Location'		:location,								
-						},lastModified.header)).end();
-					}else{
-						res.set(Object.assign({location},lastModified.header)).status(201).json(dest[id]);//return dest[req.body.id] instead of req.body, because the validation might change the data (who knows...)
-					}
-				}catch(error){
-					await recover(error,req,res);
+					res.end();
 				}
 			}catch(error){
-				console.log(error);
-				writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
-			}	
+				await recover(error,req,res);
+			}
+		}catch(error){
+			console.log(error);
+			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
 		}
 	});
 	
 	const patchObjectProps=(obj,props)=>{
-		for(let k in props){
-			const p=props[k],q=Object.hasOwn(obj,k) && obj[k];
-			if(p && q && (typeof p == 'object') && (typeof q== 'object') && !Array.isArray(p)){
-				patchObjectProps(q,p);
-			}else
-            if(p==null){
-                delete obj[k];
-            }else{
-				Object.defineProperty(obj,k,{value:p,enumerable:true,writable:true,configurable:true});
+		Object.entries(props).forEach(([k,p])=>{
+			//patch obj[k] with the value(s) of p
+			safeGuardProp(obj,k);//first make sure that we can work with "__proto__"
+			const isOwnProp=Object.hasOwn(obj,k);//
+			if(p===null){//deletion
+				if(isOwnProp){
+					delete obj[k];
+				};
+				return;
 			};
-		}
+			if(!isOwnProp){
+				/*consider the case where 
+					obj={
+						[inherited k]:{
+							prop1:1
+						}
+					}
+				  and 
+				   p={
+					   prop2:2
+				   }
+				
+				  if we force that obj has its own obj[k], then after patch we will have 
+					  obj={[k]:{prop2:1}}, i.e. we loose access to prop1!
+				  if we don't force it, then after patch we will have
+					  obj={
+							[inherited k]:{
+								prop1:1,
+								prop2:2
+							}
+						}
+					i.e. now the prototype of obj will have also a property prop2!
+				  
+				  thus we end up with an ambiquity in both cases,
+				  so we better raise an enception....
+				*/
+				throw new HTTPError(409,'conflict - patching not own property');
+			};			
+			const q=obj[k];
+			if(p && q && (typeof p == 'object') && (typeof q== 'object') && !Array.isArray(p)){				
+				patchObjectProps(obj[k],p);
+			}else{
+				//but then do we allow patching ancestors?
+				obj[k]=p;
+				//Object.defineProperty(obj,k,{value:p,enumerable:true,writable:true,configurable:true});
+			};
+		})
 	};
 
 	
-	router.patch('*',reloadBeforeWriteNeededHandler,async function patch(req,res){/**
+	router.patch('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function patch(req,res){/**
 			patches one or more items
 			when no query string is provided a single item identified solely by the url path is patched,
 				and the method returns the updated item data
 			when a query string is provided by the request it is used as filter to identify the designators
 				and the method returns the array of the afftected items data
 		*/
-		if((typeof req.body !=='object')||(req.body===null)){
-			return await putHandler(req,res);
-		};
-		const {path,query}=getPathAndQuery(req);
-		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
-		logRequest(req,{path,query,dest});
-		//console.log('dest array found:',dest && Array.isArray(dest),'dest is ',tableName,'=',dest==table);
-		if(isForbiddenDesignator(dest)){
-			writeStatusAndHeaders(res,400, 'Bad request').end();
-		}else
-		if(!dest){//404 Not Found
-			writeStatusAndHeaders(res,404, 'Not Found').end();
-		}else
-		if(!req.accepts('application/json')){//406 Not Acceptable
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
-			res.write('application/json');
-			res.end();
-		}else
-		if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
-			writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
-		}else
-		if(lastModified.validate(req,res)){
-			return;
-		}else{
+		try{
+			if((typeof req.body !=='object')||(req.body===null)){
+				return await putHandler(req,res);
+			};
+			const {path,query}=req[sRestPathAndQuery];
+			const dest =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
+			logRequest(req,{path,query,dest});
+			//console.log('dest array found:',dest && Array.isArray(dest),'dest is ',tableName,'=',dest==table);
+			if(!dest){//404 Not Found
+				writeStatusAndHeaders(res,404, 'Not Found').end();
+				return;
+			};
+			if(!req.accepts('application/json')){//406 Not Acceptable
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
+				res.write('application/json');
+				res.end();
+				return;
+			};
+			if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
+				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json'}).end();	
+				return
+			};
+			if(lastModified.validate(req,res)){
+				return;
+			};
 			//console.log('patch',req.query);
+			const items=query?Object.values(dest).filter(jpath.valueFilter(query)):null;
+			backup();
 			try{
-				const items=query?Object.values(dest).filter(jpath.valueFilter(query)):null;
-				backup();
-				try{
-					if(items){//we are patching multiple of items (non standard)
-						console.warn('non-standard PATCH on multiple items');
-						items.forEach(item=>{
-							//Object.assign(item,req.body)
-							patchObjectProps(item,req.body);
-						});
-					}else{//we are patching the destination object
-						//Object.assign(dest,req.body);
-						patchObjectProps(dest,req.body);
-					};
-					validate('invalid data',req);
-					await save(getMetadata(req));
-                    //rfc7240 
-                    if(reqPrefersMinimal(req)){
-                        //send 204
-                        writeStatusAndHeaders(res,204,Object.assign({
-							'Preference-Applied':'return=minimal',
-							'Location':req.originalUrl,
-						},lastModified.header)).end();
-                    }else{
-                        //assume representation is required
-                        res.set(lastModified.header).status(200).json(items||dest);//return the affected item(s) after the patch
-                    };
-				}catch(error){
-					await recover(error,req,res);
-				}
+				if(items){//we are patching multiple of items (non standard)
+					console.warn('non-standard PATCH on multiple items');
+					items.forEach(item=>{
+						//Object.assign(item,req.body)
+						patchObjectProps(item,req.body);
+					});
+				}else{//we are patching the destination object
+					//Object.assign(dest,req.body);
+					patchObjectProps(dest,req.body);
+				};
+				validate('invalid data',req);
+				await save(getMetadata(req));
+				//rfc7240 
+				if(reqPrefersMinimal(req)){
+					//send 204
+					writeStatusAndHeaders(res,204,Object.assign({
+						'Preference-Applied':'return=minimal',
+						'Location':req.originalUrl,
+					},lastModified.header)).end();
+				}else{
+					//assume representation is required
+					res.set(lastModified.header).status(200).json(items||dest);//return the affected item(s) after the patch
+				};
 			}catch(error){
-				console.log(error);
-				writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
-			}	
+				await recover(error,req,res);
+			}
+		}catch(error){
+			console.log(error);
+			writeStatusAndHeaders(res,500, error.message).end();//we assume that authorized users can see the error.message		
 		}
 	});
-	router.move('*',reloadBeforeWriteNeededHandler,async function move(req,res){/**
+	
+	router.move('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function move(req,res){/**
 			Non-standard
 				change the "id" of the resource
 			
 		*/
 		//we must use the original request url because express seems to decode the uri components and then apply the regEx
-		const {path,query}=getPathAndQuery(req);
-		const last =path.pop();		
-		const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset);
-		logRequest(req,{path,query,dest});
-		if(isForbiddenDesignator(dest)){
-			writeStatusAndHeaders(res,400, 'Bad request').end();
-		}else
-		if(!dest){//404 Not Found
-			writeStatusAndHeaders(res,404, 'Not Found');  
-			res.end();
-		}else
-		if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
-			writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});res.write('application/json');
-			res.end();
-		}else
-		if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
-			writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json;text/plain'});
-			res.end();	
-		}else
-		if(lastModified.validate(req,res)){
-			return;
-		}else{
-			const newId=(typeof req.body == 'string')?req.body:(req.body?.id);
+		try{
+			const {path,query}=req[sRestPathAndQuery];
+			const last =path.pop();		
+			const dest  =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
+			logRequest(req,{path,query,dest});
+			if(!dest){//404 Not Found
+				writeStatusAndHeaders(res,404, 'Not Found');  
+				res.end();
+				return;
+			};
+			if(query){
+				writeStatusAndHeaders(res,400, 'Bad request').end();
+				return;
+			};		
+			if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});res.write('application/json');
+				res.end();
+				return;
+			};
+			if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
+				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json;text/plain'});
+				res.end();	
+				return;
+			};
+			if(lastModified.validate(req,res)){
+				return;
+			};
+			const newId=(typeof req.body == 'string')?req.body:(req.body && Object.hasOwn(req.body,'id') && req.body.id);
 			if(!newId){//409 Conflict
 				writeStatusAndHeaders(res,409, 'New entity id must be specified').end();
 				return;					
@@ -605,28 +686,34 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 				res.write(JSON.stringify(dest[newId]));
 				res.end();
 				return;	
-			};	
+			};
+			backup();
 			try{
-				backup();
-				try{
-					if(req.body?.id){
-						dest[dest[last].id=newId]=dest[last];	
-					}else{
-						dest[newId]=dest[last];//we assume that the validator will fix the id property of the destination as needed
-					};
-					delete dest[last];
-					validate('invalid data',req);
-					await save(getMetadata(req));
-					res.set(lastModified.header).status(200).json(dest[newId]);
-				}catch(error){
-					await recover(error,req,res);
+				if(typeof req.body == 'string'){
+					//we assume that the validator will fix the id property of the destination as needed	
+				}else{
+					//dest[dest[last].id=newId]=dest[last];	
+					safeGuardProp(dest,last);						
+					Object.defineProperty(dest[last],'id',{value:newId,enumerable:true,writable:true,configurable:true});																	
 				}
+				safeGuardProp(dest,last);
+				if(!Object.hasOwn(dest,last)){
+					throw new HTTPError(405,'method not allowed on inherited entries')
+				};
+				safeGuardProp(dest,newId);
+				dest[newId]=dest[last];
+				delete dest[last];
+				validate('invalid data',req);
+				await save(getMetadata(req));
+				res.set(lastModified.header).status(200).json(dest[newId]);
 			}catch(error){
-				console.log(error);
-				writeStatusAndHeaders(res,500, error.message);//we assume that authorized users can see the error.message		
-				res.end();
+				await recover(error,req,res);
 			}
-		};
+		}catch(error){
+			console.log(error);
+			writeStatusAndHeaders(res,500, error.message);//we assume that authorized users can see the error.message		
+			res.end();
+		}
 	});
 	router.load=load;
 	router.validate=validate;
@@ -644,7 +731,7 @@ module.exports=async function(fileStorage,datasetValidator,rootPath='',initDatas
 	const rawData=await fileStorage.loadData();
 	let dataset=rawData?JSON.parse(rawData):initDataset;
 	if(!rawData){
-		console.log('file storage empty, initializing dataset as',initDataset);
+		console.log('file storage empty, initializing dataset');//,initDataset);
 	}
 	const error=datasetValidator(dataset);
 	if(!error){
