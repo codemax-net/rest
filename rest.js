@@ -250,13 +250,7 @@ const makeJsonRestService=function(fileStorage,dataset,datasetValidator,rootPath
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
 		*/
 		try{		
-			try{
-				await load();
-			}catch(error){
-				//Maybe the datastorage is not present, in anycase we can proceed with data provided by the api initialization
-				//until there is a write operation we can treat the dataset as in its "initial" state
-				console.warn(error.message);
-			};
+			await load();
 			const {path,query}=req[sRestPathAndQuery];
 			//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
 			const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
@@ -742,7 +736,8 @@ module.exports=async function(fileStorage,datasetValidator,rootPath='',initDatas
 	const rawData=await fileStorage.loadData();
 	let dataset=rawData?JSON.parse(rawData):initDataset;
 	if(!rawData){
-		console.log('file storage empty, initializing dataset');//,initDataset);
+		console.log('file storage empty, initializing dataset');
+		await fileStorage.saveData(JSON.stringify(dataset));
 	}
 	const error=datasetValidator(dataset);
 	if(!error){

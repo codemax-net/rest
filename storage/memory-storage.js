@@ -20,7 +20,7 @@
 *	SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 *	
 */
-module.exports=(name,data)=>({//storage	
+module.exports=(name,data='')=>({//storage	
 	name:name,
 	data:Buffer.from(data),
 	loadData:async function(){
@@ -31,10 +31,10 @@ module.exports=(name,data)=>({//storage
 		if(ifGenerationMatch){
 			console.log({ourGeneration:this._generation,usrGeneration:knownStorageMetadata})
 		}
-		if(ifGenerationMatch && (knownStorageMetadata!==this._generation)){
+		if(ifGenerationMatch && (knownStorageMetadata!==undefined) && (knownStorageMetadata!==this._generation)){
 			const error={
 				code:412,
-				message:`generation miss-match, storage generation:${this._generation} vs user generation:${metadata.generation}`
+				message:`generation miss-match, storage generation:${this._generation} vs user generation:${knownStorageMetadata}`
 			};
 			throw error;
 		};
