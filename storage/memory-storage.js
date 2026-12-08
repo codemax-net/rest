@@ -20,28 +20,56 @@
 *	SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 *	
 */
-module.exports=(name,data='')=>({//storage	
-	name:name,
-	data:Buffer.from(data),
-	loadData:async function(){
-		return this.data;
-	},
-	_generation:0,
-	saveData:async function(data,ifGenerationMatch=true,metadata=undefined,knownStorageMetadata){
-		if(ifGenerationMatch){
-			console.log({ourGeneration:this._generation,usrGeneration:knownStorageMetadata})
-		}
-		if(ifGenerationMatch && (knownStorageMetadata!==undefined) && (knownStorageMetadata!==this._generation)){
-			const error={
-				code:412,
-				message:`generation miss-match, storage generation:${this._generation} vs user generation:${knownStorageMetadata}`
+const memData={
+	/*[name]:{
+		generation:Number,
+		data:Buffer|String
+	}*/
+};
+
+module.exports=(name,data)=>{
+	const moniker=memData[name||Symbol()]||={
+		generation:0,
+		data:data?Buffer.from(data):undefined,
+		metadata:{}
+	};
+	let knownGeneration, knownData;
+	return ({//storage	
+		loadData:async function(ifGenerationNotMatch){
+			if(ifGenerationNotMatch && (knownGeneration === moniker.generation)){
+				return null;
+			}else{
+				knownData=moniker.data;
+				knownGeneration=moniker.generation;
 			};
-			throw error;
-		};
-		this.data=Buffer.from(data);	
-		this._generation++;
-	},
-	get metadata(){
-		return this._generation;
-	}
-});	
+			return knownData;
+		},
+			
+		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
+			if(ifGenerationMatch){
+				console.log({knownGen:knownGeneration,actualGen:moniker.generation});
+			}
+			if(ifGenerationMatch && (knownGeneration!==undefined) && (knownGeneration!==moniker.generation)){
+				const error={
+					code:412,
+					message:`generation miss-match, storage generation:${moniker.generation} vs user generation:${knownStorageMetadata}`
+				};
+				throw error;
+			};
+			if(metadata){
+				Object.assign(moniker.metadata,metadata)
+			};
+			this.data=moniker.data=Buffer.from(data);	
+			moniker.generation++;
+		},
+		
+		//extra props specific to memory storage
+		name,
+		get data(){
+			return moniker.data
+		},
+		set data(value){
+			moniker.data=value
+		}		
+	});
+};	

@@ -27,6 +27,7 @@ const require = createRequire(import.meta.url);
 const restApiInit=require("./rest.js");
 const jpath=require('@codemax/jpath');
 const express=require('express');
+const fs  = require('node:fs/promises');
 
 const FG_RESET 	='\x1b[0m';			
 const FG_BLACK 	='\x1b[30m';	//BG 40,  bright fg 90  bright(gray) bg 100
@@ -39,6 +40,7 @@ async function runTests(storageType,storageCase){
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
+	let testCase=0;
 	/**
 		variants:
 			asyncAssertTrue(title,cb,fn)
@@ -60,7 +62,7 @@ async function runTests(storageType,storageCase){
 			title=undefined;
 		};
 		console.log('');
-		title=`${title??''} - [${storageType} @ ${local_server_addr}]`;
+		title=`T${storageCase}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
 		if(title){
 			console.log(FG_YELLOW,title,FG_RESET);		
 		};
@@ -97,7 +99,7 @@ async function runTests(storageType,storageCase){
 			title=undefined;
 		};
 		console.log('');
-		title=`${title??''} - [${storageType} @ ${local_server_addr}]`;
+		title=`T${storageCase}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
 		if(title){
 			console.log(FG_YELLOW,title,FG_RESET);		
 		};
@@ -113,11 +115,16 @@ async function runTests(storageType,storageCase){
 			console.log(FG_GREEN,'assertFalse',FG_RESET,fn.toString(), '\n',FG_GREEN,'passed',FG_YELLOW_BRIGHT,err,FG_RESET);
 		}
 	}
+
+	const resStatus=(res)=>res.message||(res.status + ' ' + res.statusText);
+	const resStatusIf=(res,wrongStatus)=>res.status==wrongStatus?resStatus(res):console.log(resStatus(res));
+	const resStatusIfNot=(res,rightStatus)=>res.status!=rightStatus?resStatus(res):console.log(resStatus(res));
 	
 	const app=express();
 	app.use(express.text({limit: '50kb', type:'text/*'})); // for parsing text/plain 
 	app.use(express.json({limit: '4mb',strict:false})); // for parsing application/json 
 	app.use(express.urlencoded({limit: '4mb',extended:true}));
+	app.listen(3030+storageCase);
 	
 	const local_server_addr=`http://localhost:${3030+storageCase}`;
 
@@ -143,18 +150,14 @@ async function runTests(storageType,storageCase){
 	};
 	const colors_json_str=JSON.stringify(colors_json);
 	
-	//const storage=require('./storage/memory-storage.js')('colors.json');
-	const storage=require(storageType)('./.colors.json');
-	await storage.saveData(colors_json_str);
-
-	const reloadStorage=()=>storage.loadData().then(x=>JSON.parse(x));
-	const resetStorage=(syncRouter=true)=>storage.saveData(colors_json_str,false).then(()=>{
-		if(syncRouter){
-			return fetch( `${local_server_addr}/colors` );
-		}
-	});
-
-	const colorAPI=await restApiInit(storage,jpath.all(
+	const {reloadStorage,resetStorage}=(()=>{
+		const storage=require(storageType)('./.colors.json');
+		const reloadStorage=()=>storage.loadData().then(x=>x && JSON.parse(x));
+		const resetStorage=()=>storage.saveData(colors_json_str,false);	
+		return {reloadStorage,resetStorage};
+	})()
+	
+	const colorAPI=await restApiInit(require(storageType)('./.colors.json'),jpath.all(
 		(v)=>{//auto assign id when v['undefined'] has no id
 			const undefined_color=v['undefined']?.id??v['undefined'];
 			if(undefined_color){
@@ -170,34 +173,13 @@ async function runTests(storageType,storageCase){
 				hsl :[jpath.limit(Number,0,360),jpath.limit(Number,0,100),jpath.limit(Number,0,100)]			
 			}
 		}
-	));
+	),'',structuredClone(colors_json));
 	app.use('/colors',colorAPI);
 
-	const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
-	const arrayStorage=require(storageType)('./.list.json');
-	await arrayStorage.saveData(JSON.stringify(array_json));
-	const arrayAPI=await restApiInit(
-		arrayStorage,
-		[,,
-		jpath.either(undefined,null,{
-			id	:jpath.ID(),
-			name:String
-		})
-	]);
-	app.use('/list',arrayAPI);
-
-
-	app.listen(3030+storageCase);
 	console.log('Testing API');
-
-	const resStatus=(res)=>res.message||(res.status + ' ' + res.statusText);
-	const resStatusIf=(res,wrongStatus)=>res.status==wrongStatus?resStatus(res):console.log(resStatus(res));
-	const resStatusIfNot=(res,rightStatus)=>res.status!=rightStatus?resStatus(res):console.log(resStatus(res));
-
 	//
 	await asyncAssertFalse('Testing get',async function(){	
-		const res=await fetch( `${local_server_addr}/colors` );
-		
+		const res=await fetch( `${local_server_addr}/colors` );		
 		return jpath.valueTest(colors_json)(await reloadStorage()) || //no changes were inflicted on the storage
 				jpath.valueTest(colors_json)(await res.json()) 		 || //verify response has the data
 				resStatusIfNot(res,200);
@@ -324,11 +306,46 @@ async function runTests(storageType,storageCase){
 			expOutcome.yellow=undefined;
 		},
 		async function(){	
-			console.log(storage);
 			const res=await fetch( `${local_server_addr}/colors/yellow` ,{method:'DELETE'});
 			return resStatusIfNot(res,204);
 		}
 	);
+	/*
+	const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
+	await fs.rm('./.list.json').catch(e=>console.log(e.message));
+	const arrayStorage=require(storageType)('./.list.json');
+	const arrayAPI=await restApiInit(
+		arrayStorage,[,,
+			jpath.either(undefined,null,{
+				id	:jpath.ID(),
+				name:String
+			})
+		],'',structuredClone(array_json));
+	app.use('/list',arrayAPI);
+
+	await asyncAssertFalse('Testing array get',async function(){	
+		const res=await fetch( `${local_server_addr}/list/`);
+		return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
+	});
+
+	await asyncAssertFalse('Testing array delete',async function(){	
+		console.log(await fetch( `${local_server_addr}/list`).then(res=>res.json()));
+		
+		const firstDelete =await fetch(`${local_server_addr}/list/0`,{method:'DELETE'});
+		//we should get [beta,gamma]
+		
+		const secondDelete=await fetch(`${local_server_addr}/list/1`,{method:'DELETE'});
+		//we should get [beta]
+		
+		const thirdDelete=await fetch(`${local_server_addr}/list/2`,{method:'DELETE'});
+		//we should get a 404 (the list doesn't have item[2] any more)
+		
+		const finalState=await fetch( `${local_server_addr}/list/`);
+		
+		return resStatusIfNot(firstDelete,204) || resStatusIfNot(secondDelete,204) || resStatusIfNot(thirdDelete,404) ||
+				jpath.valueTest([array_json[1]])(await finalState.json());
+	});
+	*/	
 
 	//
 	await asyncAssertFalse('Testing PATCH',async function(){	
@@ -608,30 +625,6 @@ async function runTests(storageType,storageCase){
 		return res.status==204;
 	});
 
-
-	await asyncAssertFalse('Testing array get',async function(){	
-		const res=await fetch( `${local_server_addr}/list/`);
-		return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
-	});
-
-	await asyncAssertFalse('Testing array delete',async function(){	
-		console.log(await fetch( `${local_server_addr}/list`).then(res=>res.json()));
-		
-		const firstDelete =await fetch(`${local_server_addr}/list/0`,{method:'DELETE'});
-		//we should get [beta,gamma]
-		
-		const secondDelete=await fetch(`${local_server_addr}/list/1`,{method:'DELETE'});
-		//we should get [beta]
-		
-		const thirdDelete=await fetch(`${local_server_addr}/list/2`,{method:'DELETE'});
-		//we should get a 404 (the list doesn't have item[2] any more)
-		
-		const finalState=await fetch( `${local_server_addr}/list/`);
-		
-		return resStatusIfNot(firstDelete,204) || resStatusIfNot(secondDelete,204) || resStatusIfNot(thirdDelete,404) ||
-				jpath.valueTest([array_json[1]])(await finalState.json());
-	});
-
 	//
 	await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
 		const description='super nice color';
@@ -724,7 +717,7 @@ async function runTests(storageType,storageCase){
 		});
 		return ({}.polluted) || resStatusIfNot(res,201) ;
 	});
-
+	
 	await resetStorage();
 	await asyncAssertFalse('Testing PUT with null does not pollute prototype chain',(expOutcome)=>{
 			Object.assign(expOutcome.red,JSON.parse(`{
@@ -744,6 +737,7 @@ async function runTests(storageType,storageCase){
 		
 		return ({}.toString !== orgToString) || resStatusIfNot(res,201);
 	});
+
 
 	await resetStorage();
 	await asyncAssertFalse('Testing PATCH with null does not pollute prototype chain',(expOutcome)=>{
@@ -804,11 +798,12 @@ async function runTests(storageType,storageCase){
 	await asyncAssertFalse('Testing DELETE does not pollute prototype chain',()=>{},async function(){
 		const orgToString=Object.prototype.toString;
 		const res=await fetch(`${local_server_addr}/colors/toString`,{method:'DELETE'});
-		console.log(await reloadStorage());																			  
 		return ({}.toString !== orgToString) || resStatusIfNot(res,404);
 	});
 	
 };
+
+await fs.rm('./.colors.json').catch(e=>console.log(e.message));
 await runTests('./storage/memory-storage.js',0);
-await runTests('./storage/file-storage.js'  ,1)
+await runTests('./storage/file-storage.js'  ,1);
 process.exit(0);

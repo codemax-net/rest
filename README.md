@@ -40,44 +40,50 @@ app.use('/colors', colors);
 app.listen(3000);
 ```
 
-`restInit(fileStorage, datasetValidator, rootPath='', initDataset=null)` is **async** and returns an Express router.
+`restInit(storageHandler, datasetValidator, rootPath='', initDataset=null)` is **async** and returns an Express router.
 
-- **fileStorage** — a storage abstraction (see [Storage backends](#storage-backends)).
+- **storageHandler** — a storage abstraction (see [Storage backends](#storage-backends)).
 - **datasetValidator** — a function `(dataset, baseUrl) => 0 | 'error message'`, or a jpath value-test pattern (the examples in this README use jpath; any function of that shape works just as well). It may also return a *corrected object*: if validation fails but the returned object itself passes the validator, it is adopted as an **upgrade** of the stored data (useful for schema migrations, e.g. combined with `jpath.testOrUpdate`).
 - **rootPath** — a prefix prepended to request paths before resolving them in the dataset. Leave `''` unless the router is mounted in a way that strips a prefix you need back. With `rootPath=''`, `PUT /` replaces the entire dataset.
 - **initDataset** — used when the storage is empty.
 
-On startup the stored data is loaded and validated. Invalid data is logged (`contains INVALID data!`) but still served — fix or upgrade it via the validator.
+On startup the stored data is loaded and validated.
+
+The **storageHandler** is "owned" by the router. If you need to make changes to underlying file of a fileStorage, you should do this with a new storage (of the same file), or through the router interface itself (see below).
+In the example above `fileStorage('./colors.json')` is passed to restInit as an argument to make sure that only the rest module has access to this fileStorage instance.
 
 The returned router also exposes: `router.load()`, `router.save(metadata?)`, `router.validate(throwError, req?)`, and `router.lastModified`.
 
 ## URL semantics
 
-The URL path addresses a node of the JSON document:
+The URL path addresses a node of the JSON document. For example:
 
 ```
-GET /colors            → the whole dataset (object or array)
-GET /colors/red        → dataset.colors.red (mounted at /colors: dataset.red)
-GET /colors/red/hex    → a scalar value, e.g. "#ff0000"
-GET /colors/red/rgb/0  → an array item
+GET /colors            : the whole dataset (object or array)
+GET /colors/red        : dataset.colors.red (mounted at /colors: dataset.red)
+GET /colors/red/hex    : a scalar value, e.g. "#ff0000"
+GET /colors/red/rgb/0  : an array item
 ```
 
-- Arrays: `GET` on an array returns its items with `null` entries filtered out. `DELETE` on an array item **splices** it (indices are *not* preserved — see the 2024/03/20 note in `rest.js`).
-- **Falsy values** (`0`, `false`, `""`) currently respond `404` on GET/DELETE/PATCH because existence is checked by truthiness. Avoid storing bare falsy scalars as addressable resources.
+- Arrays: 
+  - `GET` on an array returns its items with `null` entries filtered out. 
+  - `DELETE` on an array item **splices** it (indices are *not* preserved — see the 2024/03/20 note in `rest.js`).
 
 ### Query-string filtering (GET and PATCH)
 
 A query string turns GET into a filter over the destination's values. The query parameters are coerced into a value-test pattern and each value of the destination is tested against it with `jpath.valueFilter`:
 
 ```
-GET /colors?id=red&id=blue        → items whose id is 'red' OR 'blue'
-GET /colors?rgb=255,0,0           → items whose rgb matches (comma lists become jpath.either)
-GET /colors?hex                   → items that have a truthy 'hex' (bare key = true)
+GET /colors?id=red&id=blue   : items whose id is 'red' OR 'blue'
+GET /colors?rgb=255,0,0      : items whose rgb matches (comma lists become jpath.either)
+GET /colors?hex              : items that have a truthy 'hex' (bare key = true)
 ```
 
-Query values are coerced before they become the filter: numeric strings become numbers, repeated keys become an alternation (`jpath.either(...)` in the example), a bare key means `true`. On **PATCH**, the same filter selects *multiple* items to patch at once. PUT/POST/DELETE/MOVE reject query strings with `400`.
+Query values are coerced before they become the filter: numeric strings become numbers, repeated keys become an alternation (`jpath.either(...)` in the example), a bare key means `true`. 
 
-**Reserved names in filters.** `__proto__` is a valid resource identifier (see [Security](#security)), but it may not be usable as a *filter key*: Express's query parser (`qs`, with `allowPrototypes` off by default) drops `__proto__` from `req.query`. The request then arrives with no filter at all, so `GET /items?__proto__=x` returns the whole collection instead of an error or an empty result. This is the query parser's behaviour, not the router's. If you need to filter on such a key, configure Express's query parser yourself (for example `app.set('query parser', …)`), understanding that this re-enables the prototype-related risks that setting guards against.
+On **PATCH**, the same filter selects *multiple* items to patch at once. PUT/POST/DELETE/MOVE reject query strings with `400`.
+
+**Reserved names in filters.** `__proto__` is a valid resource identifier (see [Security](#security)), but it may not be usable as a *filter key*: Express's query parser (`qs`, with `allowPrototypes` off by default) drops `__proto__` from `req.query`. 
 
 ## HTTP methods
 
@@ -85,17 +91,18 @@ Query values are coerced before they become the filter: numeric strings become n
 |---|---|---|
 | `GET` | Read a resource, or filter with a query string. Reloads from storage first. | `200` JSON |
 | `HEAD` | Existence + `Last-Modified` headers, no body. | `200` |
-| `PUT` | Create or replace the resource at the path. Missing intermediate objects are created (and rolled back if the transaction fails). `PUT /` (with `rootPath=''`) replaces the whole dataset. | `201` created (+ `Location`) / `200` replaced, JSON of the stored value |
+| `PUT` | Create or replace the resource at the path. Missing intermediate objects are created (and rolled back if the transaction fails). `PUT /` replaces the whole dataset. | `201` created (+ `Location`) / `200` replaced, JSON of the stored value |
 | `POST` | Append to an array (index assigned, `Location` header), or insert into an object keyed by the body's `id` (must be unique). | `201` + `Location`, JSON of the stored item |
 | `PATCH` | Merge-patch (RFC 7396): nested objects merge recursively, `null` deletes a property, arrays and scalars replace; a non-object patch replaces the target entirely. With a query string, patches all matching items (shallow `Object.assign`, an extension beyond RFC 7396). | `200` JSON of affected item(s) |
-| `DELETE` | Remove the resource. **Idempotent**: deleting an absent key succeeds (`204`, by design). **Cascades**: if the parent becomes empty, it is removed too, recursively. | `204` |
+| `DELETE` | Remove the resource. **Cascades**: if the parent becomes empty, it is removed too, recursively. | `204` |
 | `MOVE` | Non-standard: rename an object key. Body is the new id as a JSON string, or `{"id":"newId"}` (which also updates the item's `id` property). | `200` JSON of the moved item |
 
 Notes:
 
 - The JSON returned after PUT/POST/PATCH/MOVE is the **stored** value, which may differ from the request body: the validator is allowed to normalize data (with jpath, for example, `jpath.ID()` enforces `id === key`).
 - `PATCH` multi-item mode uses shallow assignment; single-resource mode uses the recursive merge with `null`-deletion.
-- `DELETE` cascade example: deleting the only property of `/users/u1` also removes `u1` itself. Design schemas with this in mind (e.g. keep a mandatory `id` property so objects never become empty accidentally).
+- `DELETE` cascade example: deleting the only property of `/users/u1` also removes `u1` itself is users has no other entity. Design schemas with this in mind (e.g. keep a mandatory `id` property so objects never become empty accidentally, or use the validator to enforce a schema).
+
 
 ### Content negotiation
 
@@ -140,7 +147,7 @@ A storage is any object with the following members. The three bundled backends i
 ```js
 {
     name,                                                 // identifier, used in the router's log lines
-    async loadData(),                                     // → the stored document as a string or Buffer of JSON
+    async loadData(ifGenerationNotMatch),                 // the stored document as a string or Buffer of JSON
     async saveData(data, ifGenerationMatch, metadata),    // persists data; reports a conflict by throwing
     lastModified                                          // optional: a storage-side timestamp (Date or date string)
 }
@@ -149,13 +156,12 @@ A storage is any object with the following members. The three bundled backends i
 The semantics the router relies on:
 
 - **`loadData()`** is called at startup, before every `GET`/`HEAD`, and whenever the router needs to resynchronise with the storage. It must resolve to the whole document as JSON text (a string or a `Buffer`); the router parses and validates it itself.
-  - Resolve to a **falsy** value (`''`, `null`, `undefined`) only to say "nothing is stored yet". At startup the router then starts from the `initDataset` passed to `restInit`. A falsy value does not mean "keep what is in memory".
-  - **Reject** (throw) when the document cannot be read. The router never writes over a dataset it could not read: a failed read before a write makes the write answer `503` until a later `loadData()` succeeds.
+  - When no data exist (e.g. file does not exist) it returns `undefined`. 
+  - When `ifGenerationNotMatch` is present and the file's generation is the same returns `null` to signify that the file is not modified externally(the router keeps its internal representation of the dataset since it was not modified). 
 - **`saveData(data, ifGenerationMatch, metadata)`** must write the *whole* document (the router always sends the complete dataset as a JSON string) and resolve when the write is durable. Its other arguments are informational for simple backends:
   - `ifGenerationMatch` is `true` on every call: the router asks for a conditional write. A backend that can detect concurrent writers (the Google Cloud Storage backend uses the object generation) should refuse to overwrite a document changed by another process.
   - `metadata` describes the request that caused the write: `{method, path, query, title, user}`. `query` is the request's query string as JSON (or `''`), `title` is the request's `x-crud-title` header, and `user` is `req.user.id` when an authentication middleware set `req.user` (otherwise `''`). A backend may store it alongside the document or ignore it.
   - To report a **conflict** (the document was modified by another process since it was loaded), throw an error whose `code` is `412`. The router then reloads the document and answers `412 Precondition Failed`, so the client can refresh and retry. If that reload fails as well, the router answers `412` and refuses further writes with `503` until the storage is readable again — it never writes a dataset whose relationship to the stored one is unknown.
-  - Throw any other error for an ordinary failure (disk full, network down). The router restores the dataset as it was before the request and answers `409` with the error message.
 - **`lastModified`** is optional. When present, the router exposes it in the `x-fs-last-modified` and `x-original-date` response headers and uses it to initialise its own `Last-Modified` timestamp. The optimistic-concurrency header (`If-Unmodified-Since`) is handled by the router itself and does not depend on it.
 
 A backend that cannot detect concurrent writers (such as the bundled file backend) may ignore `ifGenerationMatch` and never throw a `412`; the router still works, but lost updates between processes are not prevented.
@@ -163,10 +169,10 @@ A backend that cannot detect concurrent writers (such as the bundled file backen
 ### `storage/memory-storage.js`
 
 ```js
-const storage = require('@codemax/rest/storage/memory-storage.js')('colors.json', JSON.stringify(initialData));
+const storage = require('@codemax/rest/storage/memory-storage.js')('colors.json',optionalInitialData);
 ```
 
-In-memory only; nothing is persisted. Ideal for tests.
+In-memory storage.
 
 ### `storage/file-storage.js`
 
@@ -174,9 +180,9 @@ In-memory only; nothing is persisted. Ideal for tests.
 const storage = require('@codemax/rest/storage/file-storage.js')(path, readopt={}, writeopt={flag:'w+'}, backupFreq=3);
 ```
 
-Local file with timestamped backups: before each save the current file is renamed to `<path>.<timestamp>`. `backupFreq` controls backup granularity: `0` yearly, `1` monthly, `2` daily, `3` hourly (default), `4` per minute, `5` per second.
+Local file with timestamped backups: before each save the current file is renamed to `<path>.<timestamp>`. `backupFreq` controls backup granularity: `0` never, `1` monthly, `2` daily, `3` hourly (default), `4` per minute, `5` per second.
 
-**Rudimentary — intended for localhost/testing only.** It does not implement generation preconditions (no multi-process conflict detection), and a missing file rejects `loadData`.
+Local file system storage with concurrency, backup, and `ifGenerationMatch` / `ifGenerationNotMatch` support.
 
 ### `storage/google-storage.js`
 
@@ -190,17 +196,8 @@ Google Cloud Storage with real optimistic concurrency: reads track the file's `e
 
 ## Security
 
-**This router performs no authentication or authorization.** Mount it behind your own auth middleware; error messages are returned to clients verbatim (the code assumes authorized users).
-
-Hardening built in (mod 2026/12/05):
-
+- **This router performs no authentication or authorization.** Mount it behind your own auth middleware.
 - **Prototype-pollution guards.** The module allows stores with otherwise "reserved" property names such as "constructor", "prototype", without polluting the prototype chain
-
-Residual considerations:
-
-- Body size limits are whatever your `express.json`/`express.text` middleware enforces — set them.
-- The DELETE cascade (above) means a leaf delete can remove ancestor objects if they get empty; constrain it with your schema if that is undesirable.
-- Keep Express patched (`npm audit`); the router inherits Express's security posture.
 
 ## Testing
 
@@ -208,7 +205,7 @@ Residual considerations:
 npm test
 ```
 
-Runs `rest.test.mjs`: an in-process Express app on port 3030 with memory storage, exercising GET/PUT/POST/PATCH/DELETE/MOVE, query filters, `Prefer: return=minimal`, `If-Unmodified-Since` concurrency, array semantics, the security regression tests (prototype pollution, inherited-property access), and an RFC-compliance battery. See [RFC-ANALYSIS.md](RFC-ANALYSIS.md) for the RFC-by-RFC analysis and the list of accepted deviations.
+Runs `rest.test.mjs`: an in-process Express app on port 3030 with memory storage, exercising GET/PUT/POST/PATCH/DELETE/MOVE, query filters, `Prefer: return=minimal`, `If-Unmodified-Since` concurrency, array semantics, the security regression tests (prototype pollution, inherited-property access), and an RFC-compliance battery.
 
 ## License
 

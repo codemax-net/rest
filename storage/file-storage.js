@@ -40,7 +40,12 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 			return path;
 		})(),
 		
-		loadData:async function(){
+		/**
+			read the file data and extract the metadata available in the headers
+			@param ifGenerationNotMatch 	when true return null if the file generation matches
+			@return a Buffer with the file data if the file was modified, null depending on ifGenerationNotMatch, undefined if the file doesn't exist
+		*/
+		loadData:async function(ifGenerationNotMatch){
 			const handle = await fs.open(path, 'r').catch((err)=>{
 				if(err.code === 'ENOENT') {//file doesn't exit
 					console.warn('file does not exist',path);
@@ -50,13 +55,17 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 			});
 			if(!handle){
 				knownGeneration=undefined;
-			}else{			
+				return undefined;
+			}else{		
 				try {
 					const currentGen = fmtGeneration(await handle.stat({bigint:true}));
-					if((knownData===undefined)||(currentGen!==knownGeneration)){
-						knownData=await handle.readFile();
+					if(ifGenerationNotMatch && knownData && (currentGen===knownGeneration)){
+						//console.log('no reload cache:',JSON.parse(knownData));
+						return null;//return null (the caller should know how to handle this)
 					};
+					knownData=await handle.readFile();
 					knownGeneration=currentGen;
+					//console.log('reload data:',JSON.parse(knownData));
 					return knownData;
 				} finally {
 					await handle.close();
@@ -94,7 +103,7 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 				await fs.writeFile(tempPath,data,writeopt||{});
 				if(backupFreq){
 					const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
-					await fs.rename(path,bkname).catch(err=>console.log('cannot make backup ',bkname));
+					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
 				};
 				await fs.rename(tempPath,path);		
 				knownData=data;//the caller is responsible of treating this data, as we are owning them
