@@ -35,6 +35,7 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 	let knownGeneration,knownData;
 	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
 	const lockPath = `${path}.lock`;			
+	
 	return ({
 		name:(()=>{
 			return path;
@@ -92,7 +93,9 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 							throw e;
 						}
 					}
-				};				
+				};
+				//lock aquired - no external tasks will write until we are done
+				//console.log('test',metadata?.seq);
 				try {					
 					let currentGen;
 					try{
@@ -113,9 +116,11 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					};
 					await this.saveData(data,false,metadata);
 				}finally{
+					//release lock
 					await fs.rmdir(lockPath);
-				};	
+				};			
 			}else{
+				//console.log('write',metadata?.seq);
 				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
 				await fs.writeFile(tempPath,data,writeopt||{});
 				if(backupFreq){

@@ -35,6 +35,7 @@ module.exports=(name,data)=>{
 	};
 	let knownGeneration, knownData;
 	return ({//storage	
+	
 		loadData:async function(ifGenerationNotMatch){
 			if(ifGenerationNotMatch && (knownGeneration === moniker.generation)){
 				return null;
@@ -46,9 +47,6 @@ module.exports=(name,data)=>{
 		},
 			
 		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
-			if(ifGenerationMatch){
-				//console.log({knownGen:knownGeneration,actualGen:moniker.generation});
-			}
 			if(ifGenerationMatch && (knownGeneration!==undefined) && (knownGeneration!==moniker.generation)){
 				const error={
 					code:412,
@@ -59,9 +57,8 @@ module.exports=(name,data)=>{
 			if(metadata){
 				Object.assign(moniker.metadata,metadata)
 			};
-			this.data=moniker.data=Buffer.from(data);	
-			moniker.generation++;
-			knownGeneration=moniker.generation;
+			knownData=moniker.data=Buffer.from(data);	
+			knownGeneration=++moniker.generation;
 		},
 		
 		//extra props specific to memory storage

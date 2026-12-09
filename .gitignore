@@ -2,6 +2,6 @@ dev/
 node_modules/
 .cache/
 .temp/
+.dev/
 *.bak
 *.back
-.*
