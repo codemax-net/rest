@@ -123,9 +123,11 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 				//console.log('write',metadata?.seq);
 				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
 				await fs.writeFile(tempPath,data,writeopt||{});
-				if(backupFreq){
+				if(backupFreq)try{
 					const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
 					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
+				}catch(e){
+					console.warn('failed to take backup to',path);
 				};
 				await fs.rename(tempPath,path);		
 				knownData=data;//the caller should not modify anymore this data, as we are owning them
