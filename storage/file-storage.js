@@ -79,13 +79,14 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 				while(1){
 					try{
 						if(attempt){
-							await new Promise((resolve)=>setTimeout(resolve,20*(attempt**2)));
-							console.log({attempt});
+							const delay=attempt<10?attempt**2:(1024+Math.random()*100|0);
+							await new Promise((resolve)=>setTimeout(resolve,delay));
+							//console.log({attempt});
 						};
 						await fs.mkdir(lockPath);
 						break;
 					}catch(e){
-						if(attempt<10){
+						if(attempt<32){
 							attempt++
 						}else{
 							throw e;
@@ -122,7 +123,7 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
 				};
 				await fs.rename(tempPath,path);		
-				knownData=data;//the caller is responsible of treating this data, as we are owning them
+				knownData=data;//the caller should not modify anymore this data, as we are owning them
 				knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
 				this.lastModified=new Date();
 			};		

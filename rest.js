@@ -70,7 +70,7 @@ const jpath = require('@codemax/jpath');
 */
 const writeStatusAndHeaders=(res,code,phrase,headers)=>{
 	if(res.headersSent){
-		console.warn(`can not send status code, headers are sent already`);
+		console.warn(`can not send status code ${code}, headers are sent already (${res.statusCode})`);
 		return;
 	}
 	//console.log(code,typeof phrase);
@@ -97,12 +97,12 @@ const HTTPError=function(code,message){
 	this.message=message||code;
 };
 
-const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootPath,authorizationCheck){/**
+const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck){/**
 		Generates a REST service based on the provided file storage, data set, and validator.
 		@param storageHandler	storage abstraction as described in './storage/file-storage.js',etc...	
 		@param dataset 			initial dataset
 		@param datasetValidator	Validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern
-		@param rootPath			rute path of the rest router
+		@param datasetRootPath			rute path of the rest router
 		@param authorizationCheck authorizationCheck route [optional]	
 		@return an object(not an express router) which implements the CRUD REST operations based on the provided dataset
 	*/
@@ -110,12 +110,15 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 	const err412=(req)=>`The storage of "${req.path}" was modified by another user. Refresh and try again.`;
 	var backupDataset=structuredClone(dataset);
 	const lastModified=({//Locally maintained modification timestamp
+		internalGeneration:0,
 		update(useFileStorageTimestamp){
 			this.value=(useFileStorageTimestamp && storageHandler.lastModified)?new Date(storageHandler.lastModified):new Date();
 			this.value.setMilliseconds(0);
+			this.internalGeneration++;
 			this.header={
 				'Last-Modified':this.value.toGMTString(),
-				'x-fs-last-modified': `${storageHandler.lastModified}`
+				'x-fs-last-modified': `${storageHandler.lastModified}`,
+				'x-router-generation': `${this.internalGeneration}`
 			};
 			return this;
 		},
@@ -144,13 +147,16 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 	};
 	
 	let on_load_ignore_ifGenerationNotMatch_flag=false;
-	const load=async function(ifGenerationNotMatch){/**
+	let last_known_data=undefined,storageLock=null;
+	const load=async function(ifGenerationNotMatch,forceParse){/**
 			Loads the dataset from the storageHandler assuming they are a valid JSON object
 			If the data are not valid, an error is thrown
 			@return The new dataset
 		*/
+		await storageLock;
 		const data=await storageHandler.loadData(!on_load_ignore_ifGenerationNotMatch_flag && ifGenerationNotMatch);
-		if(data)try{
+		if(data||(forceParse&&last_known_data))try{
+			last_known_data=(data||=last_known_data);
 			dataset=JSON.parse(data);
 			validate(true);
 			if(ifGenerationNotMatch){
@@ -165,62 +171,68 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 		on_load_ignore_ifGenerationNotMatch_flag=false;
 		return dataset;
 	};
+	
+	
 	const saveData=async function(metadata){/**
 			Attempts to save the data to the file storage.
 			*note the storageHandler is responsible to raise an error with code 412 if the file was modified by another process
 		*/
-		await storageHandler.saveData(JSON.stringify(dataset),'ifGenerationMatch',metadata);
+		const {resolve,promise}=Promise.withResolvers();
+		load_lock=promise;
+		try{
+			await storageHandler.saveData(JSON.stringify(dataset),'ifGenerationMatch',metadata);			
+		}finally{
+			resolve();
+		}
 	};
 	
 	const save=async function(metadata=undefined){
 		await saveData(metadata);
 		lastModified.update();
 	};
-	const backup=function(){/**
-			make a structured clone of the dataset, so that we can recover in case of an error during a transaction(CRUD operation)
-		*/
-		backupDataset=structuredClone(dataset);
-	};
-	const recover=async function(error,req,res){/**
-			Used internally to recover from an error after an unsuccesful transaction(CRUD operation).
-				-In the special case that the error is a 412 (i.e. the file version was modified by another process/service)
-					we reload the data from the storageHandler
-				-In all other cases (i.e. the data failed to validate, or some internal exception is thrown)
-					we restore the data previously saved by backup()
-		*/
-		console.log('recovering from error:',error.code,error.message);		
-		if(error.code==412){//precondition failed, aka the file was modified by another process
-			try{
-				await load();
-			}catch(e){
-				console.error(e);
-				dataset=backupDataset;
-				validate(false);
-			}
-			writeStatusAndHeaders(res,412,err412(req)).end();
-		}else{//data validation conflict
-			dataset=backupDataset;
-			validate(false);//
-			writeStatusAndHeaders(res,error.code||409,error.message).end();
-		};		
-	};
+		
+	const applyModification=async(req,res,mod)=>{
+		const expInternalGeneration=lastModified.internalGeneration;
+		const backupDataset=structuredClone(dataset);
+		try{
+			const modResult=await mod();
+			if(modResult!=='noValidationNeeded'){
+				validate('invalid data',req);		
+			};
+			storageLock=Promise.withResolvers();
+			if(lastModified.internalGeneration===expInternalGeneration){
+				await saveData(getMetadata(req));
+				lastModified.update();
+				storageLock.resolve();
+			}else{
+				throw {code:412,message:'dataset generation conflict. try again later'};
+			};
+		}catch(error){
+			console.log('recovering from error:',error.code,error.message);		
+			storageLock.resolve();
+			await load('ifGenerationNotMatch','force-reparse');
+			throw error;
+		}	
+	}
+	
 	const handleWriteError=(error,res,next)=>{
 		if(res.headersSent){
 			return next(error);
 		}
-		console.log(error);
+		console.error(error);
 		try{
-			writeStatusAndHeaders(res,500,error.message).end();
+			writeStatusAndHeaders(res,error.code||500,error.message).end();
 		}catch(responseError){
 			return next(responseError);
 		}
 	};
+	
 	const sRestPathAndFilter=Symbol('rest path and query');
 	const getPathAndQuery=(req,res,next)=>{
 		try{
 			let temp=null;
 			req[sRestPathAndFilter]={
-				path :((rootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
+				path :((datasetRootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
 				query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(
 					temp.map(e=>[e[0], Array.isArray(e[1])?jpath.either(...e[1]): (e[1]==''?true:isNaN(e[1])||(typeof e[1]=='boolean')?e[1]:+e[1]) ])
 				),
@@ -326,6 +338,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			const {path,query}=req[sRestPathAndFilter];
 			let last =path.pop();
 			let part =path.slice();
+			
 			//follow the path buth don't divert to the inheritance tree.... 
 			let dest =path.reduce((root,resName,i)=>(part[i]=root) && resName && Object.hasOwn(root,resName) && root[resName],dataset);
 			logRequest(req,{path,query,dest,last,part});
@@ -340,8 +353,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			if(lastModified.validate(req,res)){
 				return;
 			};
-			backup();
-			try{
+			await applyModification(req,res,async()=>{
 				do{
 					if(Array.isArray(dest) &&  ((+last|0)==last) ){
 						dest.splice(last,1);
@@ -357,12 +369,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 					dest=part.pop();
 					last=path.pop();
 				}while((dest!=undefined) && (last!=undefined));	
-				validate('invalid data',req);				
-				await saveData(getMetadata(req));
-			}catch(error){
-				return await recover(error,req,res);
-			};
-			lastModified.update();
+				validate('invalid data',req);
+				return 'noValidationNeeded';				
+			});
 			writeStatusAndHeaders(res,204,lastModified.header).end();
 		}catch(error){
 			handleWriteError(error,res,next);
@@ -381,7 +390,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			const last = path.pop();
 			//"target resource be created or replaced..." thus if root[resName] doesn't exist we created it.
 
-			const replaceDataset=!rootPath && !last && !query && !path.length;
+			const replaceDataset=!datasetRootPath && !last && !query && !path.length;
 			if(query){
 				writeStatusAndHeaders(res,400, 'Bad request').end();
 				return;
@@ -400,9 +409,8 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				return;
 			}
 			
-			backup();
 			let statusCode=201,dest;
-			try{
+			await applyModification(req,res,async()=>{
 				if(replaceDataset){
 					dataset=req.body;
 				}else{
@@ -424,11 +432,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 					};
 				};
 				validate('invalid data',req);
-				await saveData(getMetadata(req));
-			}catch(error){
-				return await recover(error,req,res);
-			}
-			lastModified.update();
+				return 'noValidationNeeded';
+			});
+			
 			//rfc7240 
 			if(reqPrefersMinimal(req)){
 				//send 204
@@ -494,27 +500,21 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 					return;	
 				};
 			};					
-			backup();
 			let id,location=null;
-			try{
+			await applyModification(req,res,async()=>{
 				if(Array.isArray(dest)){
 					id=dest.push(req.body)-1;	
 				}else{
 					Object.defineProperty(dest,req.body.id,{value:req.body,enumerable:true,configurable:true,writable:true});
 					id=req.body.id;
 				};
-				validate('invalid data',req);
-				
+				validate('invalid data',req);				
 				if(dest[id=(req.body.id??id)]===req.body){
 					location=req.baseUrl+req.path+(req.path.endsWith('/')?'':'/')+encodeURIComponent(id);
 				};
-				//console.log('B',{dest,id,body:req.body,location,entity:dest[id]},dest[id]===req.body);
-
-				await saveData(getMetadata(req));
-			}catch(error){
-				return await recover(error,req,res);
-			}
-			lastModified.update();
+				return 'noValidationNeeded';
+			});
+			
 			if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
 				res.set(
 					Object.assign({'Preference-Applied':'return=minimal'},lastModified.header,location && {location})
@@ -616,8 +616,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			};
 			//console.log('patch',req.query);
 			const items=query?Object.values(dest).filter(jpath.valueFilter(query)):null;
-			backup();
-			try{
+			await applyModification(req,res,async()=>{
 				if(items){//we are patching multiple of items (non standard)
 					console.warn('non-standard PATCH on multiple items');
 					items.forEach(item=>{
@@ -629,11 +628,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 					patchObjectProps(dest,req.body);
 				};
 				validate('invalid data',req);
-				await saveData(getMetadata(req));
-			}catch(error){
-				return await recover(error,req,res);
-			}
-			lastModified.update();
+				return 'noValidationNeeded';
+			});
+			
 			//rfc7240 
 			if(reqPrefersMinimal(req)){
 				//send 204
@@ -698,8 +695,8 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				res.end();
 				return;	
 			};
-			backup();
-			try{
+			
+			await applyModification(req,res,async()=>{
 				if(typeof req.body == 'string'){
 					//we assume that the validator will fix the id property of the destination as needed	
 				}else{
@@ -715,11 +712,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				dest[newId]=dest[last];
 				delete dest[last];
 				validate('invalid data',req);
-				await saveData(getMetadata(req));
-			}catch(error){
-				return await recover(error,req,res);
-			}
-			lastModified.update();
+				return 'noValidationNeeded';
+			});
+			
 			res.set(lastModified.header).status(200).json(dest[newId]);
 		}catch(error){
 			handleWriteError(error,res,next);
@@ -741,11 +736,19 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				throw new Error("authorizationCheck must be an express route function!");
 			}
 		},		
-	})
+	});
+	Object.defineProperty(router,'datasetRootPath',{
+		get() {
+			return datasetRootPath;
+		},
+		set(value) {
+			datasetRootPath = value??'';
+		},		
+	});
 	return router;//{validate,load,save,get,head,put,post,patch,move,delete:delete_};
 };
 
-module.exports=async function(storageHandler,datasetValidator,rootPath='',initDataset=null,authorizationCheck=undefined){/**
+module.exports=async function(storageHandler,datasetValidator,datasetRootPath='',initDataset=null,authorizationCheck=undefined){/**
 		@param storageHandler	a file storage abstraction as described in './storage.js'	
 		@param datasetValidator	dataset validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern
 		@return returns the REST service for the dataset
@@ -769,5 +772,5 @@ module.exports=async function(storageHandler,datasetValidator,rootPath='',initDa
 		console.error(error);
 	};
 	//console.log(dataset);
-	return makeJsonRestService(storageHandler,dataset,datasetValidator,rootPath,authorizationCheck);
+	return makeJsonRestService(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck);
 }

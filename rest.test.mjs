@@ -190,6 +190,28 @@ async function runTests(storageType,storageCase){
 				resStatusIfNot(res,200);
 	});
 
+
+	await asyncAssertFalse('Testing get with dataset root path',async function(){	
+		colorAPI.datasetRootPath='red/rgb';
+		colorAPI.authorizationCheck=(req,res,next)=>{
+			const {path,query}=req[colorAPI.sRestPathAndFilter];
+			console.log(path);
+			next();
+		};
+		const res1=await fetch( `${local_server_addr}/colors/red/rgb` );
+		const res2=await fetch( `${local_server_addr}/colors/0` );
+		const res3=await fetch( `${local_server_addr}/colors/` );
+		colorAPI.authorizationCheck=undefined;
+		colorAPI.datasetRootPath='';
+		console.log(res1.status,res2.status,res3.status);//,await res2.text(),await res3.text());
+		return  resStatusIfNot(res1,404) ||
+				resStatusIfNot(res2,200) ||
+				resStatusIfNot(res3,200) ||
+				jpath.valueTest(colors_json.red.rgb[0])(await res2.text())||
+				jpath.valueTest(colors_json.red.rgb)(await res3.json());				
+	});
+	
+
 	await asyncAssertFalse('Testing GET with path',async function(){	
 		const res=await fetch( `${local_server_addr}/colors/red` );
 		return jpath.valueTest(colors_json)(await reloadStorage()) || 
@@ -606,7 +628,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
+		const res=await fetch( `${local_server_addr}/colors/orange` ,{
 			method	:'MOVE',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 			body	:"oranje"
@@ -615,7 +637,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
+		const res=await fetch( `${local_server_addr}/colors/orange` ,{
 			method	:'MOVE',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 			body	:"oranje"
@@ -625,7 +647,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/oranje` ,{
+		const res=await fetch( `${local_server_addr}/colors/oranje` ,{
 			method	:'DELETE',
 			headers	:{'If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 		});
@@ -633,7 +655,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/oranje` ,{
+		const res=await fetch( `${local_server_addr}/colors/oranje` ,{
 			method	:'DELETE',
 			headers	:{'If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 		});

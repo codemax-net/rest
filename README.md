@@ -34,32 +34,32 @@ const colors = await restInit(
         }
     },
     '',                                 // rootPath (optional, see below)
-    {}                                  // initial dataset if storage is empty
+    {},                                 // initial dataset if storage is empty
+    (req, res, next) => next()          // authorizationCheck (optional, see below): here, let every request through
 );
 app.use('/colors', colors);
 app.listen(3000);
 ```
 
-`restInit(fileStorage, datasetValidator, rootPath='', initDataset=null)` is **async** and returns an Express router.
+`restInit(fileStorage, datasetValidator, datasetRootPath='', initDataset=null, authorizationCheck)` is **async** and returns an Express router.
 
 - **fileStorage** — a storage abstraction (see [Storage backends](#storage-backends)).
 - **datasetValidator** — a function `(dataset, baseUrl) => 0 | 'error message'`, or a jpath value-test pattern (the examples in this README use jpath; any function of that shape works just as well). It may also return a *corrected object*: if validation fails but the returned object itself passes the validator, it is adopted as an **upgrade** of the stored data (useful for schema migrations, e.g. combined with `jpath.testOrUpdate`).
-- **rootPath** — a prefix prepended to request paths before resolving them in the dataset. Leave `''` unless the router is mounted in a way that strips a prefix you need back. With `rootPath=''`, `PUT /` replaces the entire dataset.
+- **datasetRootPath** — the path, inside the dataset, of the node that the router serves, so that the request path is resolved below it: 
+with `rootPath='red/rgb'`, `GET /colors/0` returns `dataset.colors.red.rgb[0]`. Leave it `''` when the dataset is served as a whole.
+Write it without a trailing slash, and note that with `rootPath=''` a `PUT` to the mount point replaces the entire dataset.
 - **initDataset** — used when the storage is empty.
-
-On startup the stored data is loaded and validated. Invalid data is logged (`contains INVALID data!`) but still served — fix or upgrade it via the validator.
-
-The returned router also exposes: `router.load()`, `router.save(metadata?)`, `router.validate(throwError, req?)`, and `router.lastModified`.
+- **authorizationCheck** — optional. An Express route function `(req, res, next)` that runs before every handler of the router: call `next()` to let a request through, or end the response to refuse it. Omit it and nothing is checked (see [Preflight authorization](#preflight-authorization)).
 
 ## URL semantics
 
 The URL path addresses a node of the JSON document:
 
 ```
-GET /colors            → the whole dataset (object or array)
-GET /colors/red        → dataset.colors.red (mounted at /colors: dataset.red)
-GET /colors/red/hex    → a scalar value, e.g. "#ff0000"
-GET /colors/red/rgb/0  → an array item
+GET /colors            : the whole dataset (object or array)
+GET /colors/red        : dataset.colors.red (mounted at /colors: dataset.red)
+GET /colors/red/hex    : a scalar value, e.g. "#ff0000"
+GET /colors/red/rgb/0  : an array item
 ```
 
 - Arrays: `GET` on an array returns its items with `null` entries filtered out. `DELETE` on an array item **splices** it (indices are *not* preserved — see the 2024/03/20 note in `rest.js`).
@@ -70,9 +70,9 @@ GET /colors/red/rgb/0  → an array item
 A query string turns GET into a filter over the destination's values. The query parameters are coerced into a value-test pattern and each value of the destination is tested against it with `jpath.valueFilter`:
 
 ```
-GET /colors?id=red&id=blue        → items whose id is 'red' OR 'blue'
-GET /colors?rgb=255,0,0           → items whose rgb matches (comma lists become jpath.either)
-GET /colors?hex                   → items that have a truthy 'hex' (bare key = true)
+GET /colors?id=red&id=blue        : items whose id is 'red' OR 'blue'
+GET /colors?rgb=255,0,0           : items whose rgb matches (comma lists become jpath.either)
+GET /colors?hex                   : items that have a truthy 'hex' (bare key = true)
 ```
 
 Query values are coerced before they become the filter: numeric strings become numbers, repeated keys become an alternation (`jpath.either(...)` in the example), a bare key means `true`. On **PATCH**, the same filter selects *multiple* items to patch at once. PUT/POST/DELETE/MOVE reject query strings with `400`.
