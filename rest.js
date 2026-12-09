@@ -149,7 +149,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			If the data are not valid, an error is thrown
 			@return The new dataset
 		*/
-		const data=await storageHandler.loadData(ifGenerationNotMatch);
+		const data=await storageHandler.loadData(!ifGenerationNotMatch && ifGenerationNotMatch);
 		if(data)try{
 			dataset=JSON.parse(data);
 			validate(true);

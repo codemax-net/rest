@@ -125,7 +125,7 @@ A storage is any object with the following members. The three bundled backends i
 ```js
 {
     name,                                                 // identifier, used in the router's log lines
-    async loadData(),                                     // → the stored document as a string or Buffer of JSON
+    async loadData(ifGenerationNotMatch),                 // the stored document as a string or Buffer of JSON
     async saveData(data, ifGenerationMatch, metadata),    // persists data; reports a conflict by throwing
     lastModified                                          // optional: a storage-side timestamp (Date or date string)
 }
@@ -134,7 +134,8 @@ A storage is any object with the following members. The three bundled backends i
 The semantics the router relies on:
 
 - **`loadData()`** is called at startup, before every `GET`/`HEAD`, and whenever the router needs to resynchronise with the storage. It must resolve to the whole document as JSON text (a string or a `Buffer`); the router parses and validates it itself.
-  - Resolve to a **falsy** value (`''`, `null`, `undefined`) only to say "nothing is stored yet". At startup the router then starts from the `initDataset` passed to `restInit`. A falsy value does not mean "keep what is in memory".
+  - Resolve to `undefined` to say "nothing is stored yet". 
+  - Resolve to `null` to say "the generation of the underlying data store layer remains the same" when ifGenerationNotMatch flag is present
   - **Reject** (throw) when the document cannot be read. The router never writes over a dataset it could not read: a failed read before a write makes the write answer `503` until a later `loadData()` succeeds.
 - **`saveData(data, ifGenerationMatch, metadata)`** must write the *whole* document (the router always sends the complete dataset as a JSON string) and resolve when the write is durable. Its other arguments are informational for simple backends:
   - `ifGenerationMatch` is `true` on every call: the router asks for a conditional write. A backend that can detect concurrent writers (the Google Cloud Storage backend uses the object generation) should refuse to overwrite a document changed by another process.
