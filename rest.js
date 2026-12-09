@@ -134,16 +134,15 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	const lastModified=({//Locally maintained modification timestamp
 		update(useFileStorageTimestamp){
 			this.value=(useFileStorageTimestamp && storageHandler.lastModified)?new Date(storageHandler.lastModified):new Date();
-			this.value.setMilliseconds(0);
 			this.header={
-				'Last-Modified':this.value.toGMTString(),
+				'Last-Modified':this.value.toGMTString(),//this is truncated to 1sec, but the value has ms accuracy
 				'x-fs-last-modified': `${storageHandler.lastModified}`,
 			};
 			return this;
 		},
 		validate(req,res){
 			const h=req.get('If-Unmodified-Since');
-			if(h && lastModified.value && (new Date(h) < lastModified.value)){
+			if(h && lastModified.value && (new Date(h) <= lastModified.value)){
 				writeStatusAndHeaders(res,412, err412(req)).end();
 				return true;
 			}else{
@@ -228,7 +227,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 			await saveData(getMetadata(req));//sucessive loads should leave our dataset the same (the storage would return null)
 			lastModified.update();		
 		}catch(error){
-			console.log('recovering from error:',error.code,error.message);	
+			//console.log('recovering from error:',error.code,error.message);	
 			dataset=backupDataset;//no need for revalidation, we assume the backupDataset is valid
 			if(error.code==412){
 				await load('ifGenerationNotMatch');
