@@ -116,9 +116,9 @@ async function runTests(storageType,storageCase){
 		}
 	}
 
-	const resStatus=(res)=>res.message||(res.status + ' ' + res.statusText);
-	const resStatusIf=(res,wrongStatus)=>res.status==wrongStatus?resStatus(res):console.log(resStatus(res));
-	const resStatusIfNot=(res,rightStatus)=>res.status!=rightStatus?resStatus(res):console.log(resStatus(res));
+	const resStatus		=(res)=>`${res.status??''} ${res.statusText??''}|${res.message??''}`;
+	const resStatusIf	=(res,wrongStatus)=>res.status==wrongStatus?resStatus(res):console.log('as expected',resStatus(res));
+	const resStatusIfNot=(res,rightStatus)=>res.status!=rightStatus?resStatus(res):console.log('as expected',resStatus(res));
 	
 	const app=express();
 	app.use(express.text({limit: '50kb', type:'text/*'})); // for parsing text/plain 
@@ -150,12 +150,15 @@ async function runTests(storageType,storageCase){
 	};
 	const colors_json_str=JSON.stringify(colors_json);
 	
+
+	
 	const {reloadStorage,resetStorage}=(()=>{
 		const storage=require(storageType)('./.colors.json');
 		const reloadStorage=()=>storage.loadData().then(x=>x && JSON.parse(x));
 		const resetStorage=()=>storage.saveData(colors_json_str,false);	
 		return {reloadStorage,resetStorage};
-	})()
+	})();
+	
 	
 	const colorAPI=await restApiInit(require(storageType)('./.colors.json'),jpath.all(
 		(v)=>{//auto assign id when v['undefined'] has no id
@@ -174,7 +177,9 @@ async function runTests(storageType,storageCase){
 			}
 		}
 	),'',structuredClone(colors_json));
+	
 	app.use('/colors',colorAPI);
+
 
 	console.log('Testing API');
 	//
@@ -206,14 +211,25 @@ async function runTests(storageType,storageCase){
 				resStatusIfNot(res,200);
 	});
 
-
+	
+	async function fetchWithRecoveryFrom412(method,options,attempts=10){
+		const res=await fetch(method,options);
+		if((res.status==412)&&((--attempts)>0)){
+			await new Promise((resolve)=>setTimeout(resolve,20));
+			console.log('error 412 - retry attempts remaining',attempts);
+			return await fetchWithRecoveryFrom412(method,options,attempts);
+		}else{
+			return res;
+		};
+	}
+	
 	//
 	await asyncAssertFalse('Testing PUT',
 		expOutcome=>{
 			expOutcome.red.description='nice color';
 		},
 		async function(){	
-			const res=await fetch( `${local_server_addr}/colors/red/description` ,{
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
 				method	:'PUT',
 				headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
 				body	:'nice color'	
@@ -224,7 +240,7 @@ async function runTests(storageType,storageCase){
 
 	//
 	await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
-		const response=await fetch( `${local_server_addr}/colors/red/description` ,{
+		const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
 			body	:'very nice color'	
@@ -250,17 +266,17 @@ async function runTests(storageType,storageCase){
 				"hsl":[0,100,50]
 			}
 		});
-		const r1=await fetch( `${local_server_addr}/colors` ,{
+		const r1=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:newData
 		});
-		const r2=await fetch( `${local_server_addr}/colors` ,{
+		const r2=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:oldData
 		});
-		const r3=await fetch( `${local_server_addr}/colors` ,{
+		const r3=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'GET',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 		});
@@ -275,7 +291,7 @@ async function runTests(storageType,storageCase){
 			expOutcome.yellow=yellow;
 		},
 		async function(expOutcome){	
-			const res=await fetch( `${local_server_addr}/colors` ,{
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 				method	:'POST',
 				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 				body	:JSON.stringify(yellow)
@@ -291,7 +307,7 @@ async function runTests(storageType,storageCase){
 			delete gray.id;//auto ID should recreate it and the REST should return the location after the validator choice of id 
 		},
 		async function(expOutcome){	
-			const res=await fetch( `${local_server_addr}/colors` ,{
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 				method	:'POST',
 				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 				body	:JSON.stringify(gray)
@@ -306,11 +322,11 @@ async function runTests(storageType,storageCase){
 			expOutcome.yellow=undefined;
 		},
 		async function(){	
-			const res=await fetch( `${local_server_addr}/colors/yellow` ,{method:'DELETE'});
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow` ,{method:'DELETE'});
 			return resStatusIfNot(res,204);
 		}
 	);
-	/*
+	
 	const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
 	await fs.rm('./.list.json').catch(e=>console.log(e.message));
 	const arrayStorage=require(storageType)('./.list.json');
@@ -324,28 +340,28 @@ async function runTests(storageType,storageCase){
 	app.use('/list',arrayAPI);
 
 	await asyncAssertFalse('Testing array get',async function(){	
-		const res=await fetch( `${local_server_addr}/list/`);
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
 		return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
 	});
 
 	await asyncAssertFalse('Testing array delete',async function(){	
-		console.log(await fetch( `${local_server_addr}/list`).then(res=>res.json()));
+		console.log(await fetchWithRecoveryFrom412( `${local_server_addr}/list`).then(res=>res.json()));
 		
-		const firstDelete =await fetch(`${local_server_addr}/list/0`,{method:'DELETE'});
+		const firstDelete =await fetchWithRecoveryFrom412(`${local_server_addr}/list/0`,{method:'DELETE'});
 		//we should get [beta,gamma]
 		
-		const secondDelete=await fetch(`${local_server_addr}/list/1`,{method:'DELETE'});
+		const secondDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/1`,{method:'DELETE'});
 		//we should get [beta]
 		
-		const thirdDelete=await fetch(`${local_server_addr}/list/2`,{method:'DELETE'});
+		const thirdDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/2`,{method:'DELETE'});
 		//we should get a 404 (the list doesn't have item[2] any more)
 		
-		const finalState=await fetch( `${local_server_addr}/list/`);
+		const finalState=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
 		
 		return resStatusIfNot(firstDelete,204) || resStatusIfNot(secondDelete,204) || resStatusIfNot(thirdDelete,404) ||
 				jpath.valueTest([array_json[1]])(await finalState.json());
 	});
-	*/	
+	
 
 	//
 	await asyncAssertFalse('Testing PATCH',async function(){	
@@ -353,7 +369,7 @@ async function runTests(storageType,storageCase){
 			description:'nice color',
 			composition:'mostly red'
 		};
-		const res=await fetch( `${local_server_addr}/colors/red` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -367,7 +383,7 @@ async function runTests(storageType,storageCase){
 			description:'very nice color',
 			composition:'primary'
 		};
-		const res=await fetch( `${local_server_addr}/colors?id=red&id=green` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors?id=red&id=green` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -384,7 +400,7 @@ async function runTests(storageType,storageCase){
 			'red'  :{rating:10},
 			'blue' :{rating:15}
 		};
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -401,7 +417,7 @@ async function runTests(storageType,storageCase){
 			'red'  :{rating:10},
 			'blue' :{rating:15}
 		};
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Prefer': 'return=minimal,foo,bar'},
 			body	:JSON.stringify(patch)
@@ -411,7 +427,7 @@ async function runTests(storageType,storageCase){
 			return statusError;
 		}
 		const url=`${local_server_addr}${res.headers.get('location')}`;
-		const representation=await fetch(url);
+		const representation=await fetchWithRecoveryFrom412(url);
 		const colors=await reloadStorage();
 		return jpath.all(colors,patch)(await representation.json()) || resStatusIfNot(representation,200);
 						 
@@ -424,7 +440,7 @@ async function runTests(storageType,storageCase){
 			'red'  :{rating:null},
 			'blue' :{rating:null}
 		};
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -445,7 +461,7 @@ async function runTests(storageType,storageCase){
 			'red'  :{ratings:[11,21,31]},
 			'blue' :{ratings:[12,22,32]}
 		};
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -462,7 +478,7 @@ async function runTests(storageType,storageCase){
 			'red'  :{ratings:[111,121]},
 			'blue' :{ratings:[112,122]}
 		};
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 			body	:JSON.stringify(patch)
@@ -485,7 +501,7 @@ async function runTests(storageType,storageCase){
 			delete expOutcome.red;
 		},
 		async function(expOutcome){	
-			const res=await fetch( `${local_server_addr}/colors/red` ,{
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
 				method	:'MOVE',
 				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 				body	:JSON.stringify({id:'redish'})
@@ -498,7 +514,7 @@ async function runTests(storageType,storageCase){
 			expOutcome.red.id='red';
 			delete expOutcome.redish;
 		},async function(expOutcome){	
-			const res=await fetch( `${local_server_addr}/colors/redish` ,{
+			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/redish` ,{
 				method	:'MOVE',
 				headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
 				body	:'red'
@@ -509,7 +525,7 @@ async function runTests(storageType,storageCase){
 	//
 	await asyncAssertFalse('Testing MOVE on existing destination',()=>{},async function(expOutcome){	
 		//should return 409 because red exists	
-		const res=await fetch( `${local_server_addr}/colors/red` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
 			method	:'MOVE',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
 			body	:'green'
@@ -519,7 +535,7 @@ async function runTests(storageType,storageCase){
 
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'POST',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 			body	:JSON.stringify({
@@ -533,7 +549,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 			method	:'POST',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 			body	:JSON.stringify({
@@ -548,7 +564,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 			body	:JSON.stringify({
@@ -559,7 +575,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 			body	:JSON.stringify({
@@ -571,7 +587,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange/hex` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 			body	:"#ffaa00"
@@ -580,7 +596,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange/hex` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 			body	:"#ffaa00"
@@ -590,7 +606,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
 			method	:'MOVE',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 			body	:"oranje"
@@ -599,7 +615,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/orange` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
 			method	:'MOVE',
 			headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 			body	:"oranje"
@@ -609,7 +625,7 @@ async function runTests(storageType,storageCase){
 	});
 
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/oranje` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/oranje` ,{
 			method	:'DELETE',
 			headers	:{'If-Unmodified-Since':new Date(Date.now()-1000).toGMTString()},
 		});
@@ -617,7 +633,7 @@ async function runTests(storageType,storageCase){
 		return res.status==412;
 	});
 	await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-		const res=await fetch( `${local_server_addr}/colors/oranje` ,{
+		const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/oranje` ,{
 			method	:'DELETE',
 			headers	:{'If-Unmodified-Since':new Date(Date.now()+1000).toGMTString()},
 		});
@@ -631,7 +647,7 @@ async function runTests(storageType,storageCase){
 		const tstColors=await reloadStorage()
 		tstColors.red.description='super nice color';
 		
-		const response=await fetch( `${local_server_addr}/colors/red/description` ,{
+		const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
 			body	:description		
@@ -647,8 +663,102 @@ async function runTests(storageType,storageCase){
 			length	:response.headers.get('Content-Length')
 		});
 	});	
-
-
+	
+	//Authorization & concurrency tests
+	await asyncAssertFalse('Testing PUT with authorization & concurrency  check',
+		expOutcome=>{
+			['red','blue','green'].forEach(color=>{
+				expOutcome[color].private=(color=='red')||undefined;
+				expOutcome[color].public =true;
+			});
+		},
+		async function(){	
+			colorAPI.authorizationCheck=(req,res,next)=>{
+				const {path,query}=req[colorAPI.sRestPathAndFilter];
+				switch(path[0]){
+					case 'red':
+						next();
+						break;
+					default:
+						if(path[1]==='public'){
+							next();
+						}else{
+							res.status(401).end();//unauthorized to write in anything but red, or description of any color
+						}
+				};
+			};
+			const errors=await Promise.allSettled(['red','blue','green'].flatMap((color,i)=>['private','public'].map(access=>
+				fetchWithRecoveryFrom412( `${local_server_addr}/colors/${color}/${access}` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:'true'
+				}).then(res=>{
+					const err=resStatusIfNot(res,((color=='red')||(access=='public'))?201:401);
+					if(!err){
+						res.text().then(text=>console.log(`${color}/${access}:"${text}"`,res.status));
+					};
+					return err;
+				})
+			)));
+			colorAPI.authorizationCheck=undefined;
+			console.log(await reloadStorage());
+			return errors.some(error=>error.value)?errors:false;
+		}
+	);	
+	
+	
+	await asyncAssertFalse('Testing POST with authorization & concurrency check',
+		expOutcome=>{
+			'abcdef'.split('').forEach(letter=>{
+				expOutcome[letter]={
+					id:letter,
+					hex:`#${letter.repeat(6)}`,
+					rgb:[1,2,3],
+					hsl:[1,2,3]
+				};
+			});
+		},
+		
+		async function(){	
+			colorAPI.authorizationCheck=(req,res,next)=>{
+				const {path,query}=req[colorAPI.sRestPathAndFilter];
+				next();
+				return;
+				switch(path[0]){
+					case 'red':
+						next();
+						break;
+					default:
+						if(path[1]==='public'){
+							next();
+						}else{
+							res.status(401).end();//unauthorized to write in anything but red, or description of any color
+						}
+				};
+			};
+			const errors=await Promise.allSettled('abcdef'.split('').map(letter=>
+				fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'POST',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify({
+						id:letter,
+						hex:`#${letter.repeat(6)}`,
+						rgb:[1,2,3],
+						hsl:[1,2,3]
+					})
+				}).then(res=>{
+					const err=resStatusIfNot(res,201);//((color=='red')||(access=='public'))?201:401);
+					if(!err){
+						res.text().then(text=>console.log(`${letter}:"${text}"`,res.status));
+					};
+					return err;
+				})
+			));
+			colorAPI.authorizationCheck=undefined;
+			console.log(await reloadStorage());
+			return errors.some(error=>error.value)?errors:false;
+		}
+	);	
 
 	//
 	// Security regression tests (prototype pollution & inherited property access)
@@ -663,7 +773,7 @@ async function runTests(storageType,storageCase){
 			 }
 		 }`))
 		},async function(){
-			const res=await fetch(`${local_server_addr}/colors/red/constructor/prototype/polluted`,{
+			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype/polluted`,{
 				method	:'PUT',
 				headers	:{'Content-Type': 'application/json'},
 				body	:`"polluted via constructor/prototype"`
@@ -672,7 +782,6 @@ async function runTests(storageType,storageCase){
 		}
 	);
 
-	await resetStorage();
 	await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
 			Object.assign(expOutcome.green,JSON.parse(`{
 				 "__proto__":{
@@ -680,7 +789,7 @@ async function runTests(storageType,storageCase){
 				 }
 			 }`));
 		},async function(){
-		const res=await fetch(`${local_server_addr}/colors/green/__proto__`,{
+		const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/green/__proto__`,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'application/json'},
 			body	:`{"polluted":"polluted via __proto__ path"}`
@@ -689,7 +798,6 @@ async function runTests(storageType,storageCase){
 										 
 	});
 
-	await resetStorage();
 	await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
 			Object.assign(expOutcome.blue,JSON.parse(`{
 				 "__proto__":{
@@ -705,7 +813,7 @@ async function runTests(storageType,storageCase){
 				 }
 			 }`));
 		},async function(){
-		const res=await fetch(`${local_server_addr}/colors/blue/__proto__/polluted/marker`,{
+		const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/blue/__proto__/polluted/marker`,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'application/json'},
 			body	:`{"__proto__":{
@@ -718,7 +826,7 @@ async function runTests(storageType,storageCase){
 		return ({}.polluted) || resStatusIfNot(res,201) ;
 	});
 	
-	await resetStorage();
+	await resetStorage();//this will cause the next fetch to raise 412, because we are writing to the storage outside of the router
 	await asyncAssertFalse('Testing PUT with null does not pollute prototype chain',(expOutcome)=>{
 			Object.assign(expOutcome.red,JSON.parse(`{
 				 "constructor":{
@@ -729,7 +837,7 @@ async function runTests(storageType,storageCase){
 			 }`));
 		},async function(){
 		const orgToString={}.toString;
-		const res=await fetch(`${local_server_addr}/colors/red/constructor/prototype`,{
+		const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype`,{
 			method	:'PUT',
 			headers	:{'Content-Type': 'application/json'},
 			body	:`{"toString":null}`
@@ -738,13 +846,11 @@ async function runTests(storageType,storageCase){
 		return ({}.toString !== orgToString) || resStatusIfNot(res,201);
 	});
 
-
-	await resetStorage();
 	await asyncAssertFalse('Testing PATCH with null does not pollute prototype chain',(expOutcome)=>{
 			//patching to null should delete colors.red.toString own property (per RFC patch to null)
 		},async function(){
 		const orgToString={}.toString;
-		const res=await fetch(`${local_server_addr}/colors/red`,{
+		const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red`,{
 			method	:'PATCH',
 			headers	:{'Content-Type': 'application/json'},
 			body	:`{"toString":null}`
@@ -752,7 +858,6 @@ async function runTests(storageType,storageCase){
 		return ({}.toString !== orgToString) || resStatusIfNot(res,200);
 	});
 
-	await resetStorage();
 	await asyncAssertFalse('Testing POST does not pollute prototype chain',(expOutcome)=>{
 			expOutcome.foo=JSON.parse(`{
 				"id":"foo",
@@ -769,7 +874,7 @@ async function runTests(storageType,storageCase){
 				}
 			}`);
 		},async function(expOutcome){
-			const res=await fetch(`${local_server_addr}/colors`,{
+			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors`,{
 				method	:'POST',
 				headers	:{'Content-Type': 'application/json'},
 				body	:JSON.stringify(expOutcome.foo)
@@ -778,14 +883,13 @@ async function runTests(storageType,storageCase){
 		}
 	);
 
-	await resetStorage();
 	await asyncAssertFalse('Testing MOVE does not pollute prototype chain',(expOutcome)=>{
 			Object.defineProperty(expOutcome,'__proto__',{value:expOutcome.red});
 			expOutcome['__proto__'].id='__proto__';
 			delete expOutcome.red;
 		},
 		async function(){
-			const res=await fetch(`${local_server_addr}/colors/red`,{
+			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red`,{
 				method	:'MOVE',
 				headers	:{'Content-Type': 'application/json'},
 				body	:'"__proto__"'
@@ -794,10 +898,9 @@ async function runTests(storageType,storageCase){
 		}
 	);
 
-	await resetStorage();
 	await asyncAssertFalse('Testing DELETE does not pollute prototype chain',()=>{},async function(){
 		const orgToString=Object.prototype.toString;
-		const res=await fetch(`${local_server_addr}/colors/toString`,{method:'DELETE'});
+		const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/toString`,{method:'DELETE'});
 		return ({}.toString !== orgToString) || resStatusIfNot(res,404);
 	});
 	

@@ -47,12 +47,12 @@ module.exports=(name,data)=>{
 			
 		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
 			if(ifGenerationMatch){
-				console.log({knownGen:knownGeneration,actualGen:moniker.generation});
+				//console.log({knownGen:knownGeneration,actualGen:moniker.generation});
 			}
 			if(ifGenerationMatch && (knownGeneration!==undefined) && (knownGeneration!==moniker.generation)){
 				const error={
 					code:412,
-					message:`generation miss-match, storage generation:${moniker.generation} vs user generation:${knownStorageMetadata}`
+					message:`generation miss-match, storage generation:${moniker.generation} vs user generation:${knownGeneration}`
 				};
 				throw error;
 			};
@@ -61,6 +61,7 @@ module.exports=(name,data)=>{
 			};
 			this.data=moniker.data=Buffer.from(data);	
 			moniker.generation++;
+			knownGeneration=moniker.generation;
 		},
 		
 		//extra props specific to memory storage

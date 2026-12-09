@@ -29,6 +29,15 @@
 const express = require('express');
 const jpath = require('@codemax/jpath');
 
+/**
+	
+	we don't attempt lock-read-modify-write-unlock operations
+	instead we maintain our own dataset object hoping that when we call saveData with the 'ifGenerationMatch' flag,
+	 we will not hit a 412 error (which implies in our spec that the datastorage was modified inbetween)
+	  in that case the client has to try again later.
+	 assuming that no other task is touching the file we should never hit 412 (unless the if-Unmodified-Since header is present)
+
+**/
 
 /**
 	notice. mod 2024/03/20
@@ -88,11 +97,13 @@ const HTTPError=function(code,message){
 	this.message=message||code;
 };
 
-const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootPath){/**
+const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootPath,authorizationCheck){/**
 		Generates a REST service based on the provided file storage, data set, and validator.
-		@param storageHandler		A file storage abstraction as described in './storage.js'	
-		@param dataset 			The initial dataset
-		@param datasetValidator	Validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern		
+		@param storageHandler	storage abstraction as described in './storage/file-storage.js',etc...	
+		@param dataset 			initial dataset
+		@param datasetValidator	Validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern
+		@param rootPath			rute path of the rest router
+		@param authorizationCheck authorizationCheck route [optional]	
 		@return an object(not an express router) which implements the CRUD REST operations based on the provided dataset
 	*/
 	console.log(storageHandler.metadata,storageHandler.lastModified);
@@ -131,36 +142,39 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 		};
 		return !error;
 	};
-	let reloadBeforeWriteNeeded=false;
-	let knownStorageMetadata=storageHandler.metadata;
 	
+	let on_load_ignore_ifGenerationNotMatch_flag=false;
 	const load=async function(ifGenerationNotMatch){/**
 			Loads the dataset from the storageHandler assuming they are a valid JSON object
 			If the data are not valid, an error is thrown
 			@return The new dataset
 		*/
 		const data=await storageHandler.loadData(ifGenerationNotMatch);
-		if(data){
+		if(data)try{
 			dataset=JSON.parse(data);
 			validate(true);
+			if(ifGenerationNotMatch){
+				//we know for sure that an other task modified the file, our local modification detects now though
+				lastModified.update();
+			};
+		}catch(err){
+			//next time we must ignore ifGenerationNotMatch, because for the storageHandler it may be that nothing changed and thus it will return to us null
+			on_load_ignore_ifGenerationNotMatch_flag=true;
+			throw err;
 		};
-		reloadBeforeWriteNeeded=false;
-		knownStorageMetadata=storageHandler.metadata;
+		on_load_ignore_ifGenerationNotMatch_flag=false;
 		return dataset;
 	};
 	const saveData=async function(metadata){/**
 			Attempts to save the data to the file storage.
 			*note the storageHandler is responsible to raise an error with code 412 if the file was modified by another process
 		*/
-		await storageHandler.saveData(JSON.stringify(dataset),true,metadata,knownStorageMetadata);
+		await storageHandler.saveData(JSON.stringify(dataset),'ifGenerationMatch',metadata);
 	};
-	const updateAfterSave=()=>{
-		knownStorageMetadata=storageHandler.metadata;
-		lastModified.update();
-	};
+	
 	const save=async function(metadata=undefined){
 		await saveData(metadata);
-		updateAfterSave();
+		lastModified.update();
 	};
 	const backup=function(){/**
 			make a structured clone of the dataset, so that we can recover in case of an error during a transaction(CRUD operation)
@@ -180,7 +194,6 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				await load();
 			}catch(e){
 				console.error(e);
-				reloadBeforeWriteNeeded=true;				
 				dataset=backupDataset;
 				validate(false);
 			}
@@ -202,22 +215,27 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			return next(responseError);
 		}
 	};
-	const sRestPathAndQuery=Symbol('rest path and query');
+	const sRestPathAndFilter=Symbol('rest path and query');
 	const getPathAndQuery=(req,res,next)=>{
 		try{
 			let temp=null;
-			req[sRestPathAndQuery]={
+			req[sRestPathAndFilter]={
 				path :((rootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
 				query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(
 					temp.map(e=>[e[0], Array.isArray(e[1])?jpath.either(...e[1]): (e[1]==''?true:isNaN(e[1])||(typeof e[1]=='boolean')?e[1]:+e[1]) ])
-				)
+				),
 			};
-			next();
+			if(authorizationCheck){
+				authorizationCheck(req,res,next);
+			}else{
+				next();
+			}
 		}catch(e){
 			console.error(e.message);
 			writeStatusAndHeaders(res,400, 'Bad request').end();	
 		}
 	};
+	
 	
 	const getMetadata=(req)=>{
 		const metadata={method:req.method,path:req.path,title:req.get('x-crud-title')};
@@ -251,8 +269,8 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
 		*/
 		try{		
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];
+			await load('ifGenerationNotMatch');
+			const {path,query}=req[sRestPathAndFilter];
 			//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
 			const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
 			logRequest(req,{path,query,dest});
@@ -299,29 +317,13 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 		}		
 	});
 	
-	const reloadBeforeWriteNeededHandler=async(req,res,next)=>{
-		if(reloadBeforeWriteNeeded){
-			try{
-				await load();
-				next();
-			}catch(e){
-				console.error(e);
-				writeStatusAndHeaders(res,503, 'Service unavailable').end();
-				return;
-			}
-		}else{
-			next();
-		};		
-	}
-	
-	router.delete('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function deleteFn(req,res,next){/**
+	router.delete('*',getPathAndQuery,async function deleteFn(req,res,next){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
 			The DELETE method requests that the origin server remove the association between the target resource and its current functionality. 
 			In effect, this method is similar to the "rm" command in UNIX.
 		*/
 		try{		
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];
+			const {path,query}=req[sRestPathAndFilter];
 			let last =path.pop();
 			let part =path.slice();
 			//follow the path buth don't divert to the inheritance tree.... 
@@ -359,23 +361,22 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 				await saveData(getMetadata(req));
 			}catch(error){
 				return await recover(error,req,res);
-			}
-			updateAfterSave();
+			};
+			lastModified.update();
 			writeStatusAndHeaders(res,204,lastModified.header).end();
 		}catch(error){
 			handleWriteError(error,res,next);
 		}
 	});
     let putHandler=null;
-	router.put('*',getPathAndQuery,reloadBeforeWriteNeededHandler,putHandler=async function put(req,res,next){/**
+	router.put('*',getPathAndQuery,putHandler=async function put(req,res,next){/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4 
 				The PUT method requests that the state of the target resource be created or replaced 
 				with the state defined by the representation enclosed in the request message content. 
 			
 		*/
 		try{
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];		
+			const {path,query}=req[sRestPathAndFilter];		
 			//convert the path to a designator so that we can set dest[last]=req
 			const last = path.pop();
 			//"target resource be created or replaced..." thus if root[resName] doesn't exist we created it.
@@ -427,7 +428,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			}catch(error){
 				return await recover(error,req,res);
 			}
-			updateAfterSave();
+			lastModified.update();
 			//rfc7240 
 			if(reqPrefersMinimal(req)){
 				//send 204
@@ -447,7 +448,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 	});
     
     
-	router.post('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function post(req,res,next){/**
+	router.post('*',getPathAndQuery,async function post(req,res,next){/**
 		As defined in https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3
 		The POST method requests that the target resource process the representation enclosed in the request according to the resource's own specific semantics. 
 			...Creating a new resource that has yet to be identified by the origin server and 
@@ -457,8 +458,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			If the posted item has an "id", we check it for uniquenesss before appending the item in the designator array.
 	*/
 		try{
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];
+			const {path,query}=req[sRestPathAndFilter];
 			const dest =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
 			logRequest(req,{path,query,dest,body:req.body});
 			if(!dest){//404 Not Found
@@ -514,7 +514,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			}catch(error){
 				return await recover(error,req,res);
 			}
-			updateAfterSave();
+			lastModified.update();
 			if(reqPrefersMinimal(req)){//rfc7240: minimal response keeps 201 + Location (the RFC's own example)
 				res.set(
 					Object.assign({'Preference-Applied':'return=minimal'},lastModified.header,location && {location})
@@ -582,7 +582,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 	};
 
 	
-	router.patch('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function patch(req,res,next){/**
+	router.patch('*',getPathAndQuery,async function patch(req,res,next){/**
 			patches one or more items
 			when no query string is provided a single item identified solely by the url path is patched,
 				and the method returns the updated item data
@@ -593,8 +593,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			if((typeof req.body !=='object')||(req.body===null)){
 				return await putHandler(req,res,next);
 			};
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];
+			const {path,query}=req[sRestPathAndFilter];
 			const dest =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
 			logRequest(req,{path,query,dest});
 			//console.log('dest array found:',dest && Array.isArray(dest),'dest is ',tableName,'=',dest==table);
@@ -634,7 +633,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			}catch(error){
 				return await recover(error,req,res);
 			}
-			updateAfterSave();
+			lastModified.update();
 			//rfc7240 
 			if(reqPrefersMinimal(req)){
 				//send 204
@@ -651,15 +650,14 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 		}
 	});
 	
-	router.move('*',getPathAndQuery,reloadBeforeWriteNeededHandler,async function move(req,res,next){/**
+	router.move('*',getPathAndQuery,async function move(req,res,next){/**
 			Non-standard
 				change the "id" of the resource
 			
 		*/
 		//we must use the original request url because express seems to decode the uri components and then apply the regEx
 		try{
-			await load(true);//ifGenerationNotMatch
-			const {path,query}=req[sRestPathAndQuery];
+			const {path,query}=req[sRestPathAndFilter];
 			const last =path.pop();		
 			const dest  =path.reduce( (root,resName)=>root && resName && Object.hasOwn(root,resName) && root[resName], dataset);
 			logRequest(req,{path,query,dest});
@@ -721,7 +719,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 			}catch(error){
 				return await recover(error,req,res);
 			}
-			updateAfterSave();
+			lastModified.update();
 			res.set(lastModified.header).status(200).json(dest[newId]);
 		}catch(error){
 			handleWriteError(error,res,next);
@@ -731,10 +729,23 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,rootP
 	router.validate=validate;
 	router.save=save;
 	router.lastModified=lastModified;
+	router.sRestPathAndFilter=sRestPathAndFilter;
+	Object.defineProperty(router,'authorizationCheck',{
+		get() {
+			return authorizationCheck;
+		},
+		set(value) {
+			if((value===undefined)||(typeof value==='function')){				
+				authorizationCheck = value;
+			}else{
+				throw new Error("authorizationCheck must be an express route function!");
+			}
+		},		
+	})
 	return router;//{validate,load,save,get,head,put,post,patch,move,delete:delete_};
 };
 
-module.exports=async function(storageHandler,datasetValidator,rootPath='',initDataset=null){/**
+module.exports=async function(storageHandler,datasetValidator,rootPath='',initDataset=null,authorizationCheck=undefined){/**
 		@param storageHandler	a file storage abstraction as described in './storage.js'	
 		@param datasetValidator	dataset validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern
 		@return returns the REST service for the dataset
@@ -758,5 +769,5 @@ module.exports=async function(storageHandler,datasetValidator,rootPath='',initDa
 		console.error(error);
 	};
 	//console.log(dataset);
-	return makeJsonRestService(storageHandler,dataset,datasetValidator,rootPath);
+	return makeJsonRestService(storageHandler,dataset,datasetValidator,rootPath,authorizationCheck);
 }

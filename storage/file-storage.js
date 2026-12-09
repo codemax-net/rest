@@ -75,8 +75,24 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 		
 		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
 			if(ifGenerationMatch && (knownGeneration!==undefined)){
-				await fs.mkdir(lockPath);
-				try {
+				let attempt=0;
+				while(1){
+					try{
+						if(attempt){
+							await new Promise((resolve)=>setTimeout(resolve,20*(attempt**2)));
+							console.log({attempt});
+						};
+						await fs.mkdir(lockPath);
+						break;
+					}catch(e){
+						if(attempt<10){
+							attempt++
+						}else{
+							throw e;
+						}
+					}
+				};				
+				try {					
 					let currentGen;
 					try{
 						currentGen = fmtGeneration(await fs.stat(path,{bigint:true}));						 
