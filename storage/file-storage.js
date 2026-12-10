@@ -24,42 +24,100 @@
 /**
 	Rundimental!!! use only for testing on local host
 */
-const fs  = require('fs');
+const fs  = require('node:fs/promises');
+const crypto= require('node:crypto');
 const tsRx=/T|\:|\-/g;
-const dateToTimestampStr=(date)=>(date??new Date()).toISOString().substr(0,19).replace(tsRx,'');
-module.exports=(path,readopt={},writeopt={flag:'w+'})=>({//storage	
-	name:(()=>{
-		return path;
-	})(),
-	loadData:async function(){
-		return new Promise((resolve,reject)=>{
-			fs.readFile(path,readopt||{},(err,buf)=>{
-				if(err){
-					reject(err);
+const dateToTimestampStr=(date,backupFreq)=>(date??new Date()).toISOString().substr(0,19).replace(tsRx,'').substr(0,4+backupFreq*2);
+/**
+	backupFreq:	0:never, 1:monthly, 2:daily, 3:hour, 4:min, 5:sec
+**/
+module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage	
+	let knownGeneration,knownData;
+	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
+	const lockPath = `${path}.lock`;			
+	return ({
+		name:(()=>{
+			return path;
+		})(),
+		
+		/**
+			read the file data and extract the metadata available in the headers
+			@param ifGenerationNotMatch 	when true return null if the file generation matches
+			@return a Buffer with the file data if the file was modified, null depending on ifGenerationNotMatch, undefined if the file doesn't exist
+		*/
+		loadData:async function(ifGenerationNotMatch){
+			const handle = await fs.open(path, 'r').catch((err)=>{
+				if(err.code === 'ENOENT') {//file doesn't exit
+					console.warn('file does not exist',path);
 				}else{
-					resolve(buf);
-				}
-			})
-		})
-	},
-	saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
-		return new Promise((resolve,reject)=>{
-			fs.rename(path,`${path}.${dateToTimestampStr()}`,(err)=>{
-				if(err){
-					reject(err);
-				}else{
-					fs.writeFile(path,data,writeopt||{},(err)=>{
-						if(err){
-							reject(err);
+					throw err;
+				};				
+			});
+			if(!handle){
+				knownGeneration=undefined;
+				return undefined;
+			}else{		
+				try {
+					const currentGen = fmtGeneration(await handle.stat({bigint:true}));
+					if(ifGenerationNotMatch && knownData && (currentGen===knownGeneration)){
+						//console.log('no reload cache:',JSON.parse(knownData));
+						return null;//return null (the caller should know how to handle this)
+					};
+					knownData=await handle.readFile();
+					knownGeneration=currentGen;
+					//console.log('reload data:',JSON.parse(knownData));
+					return knownData;
+				} finally {
+					await handle.close();
+				}	
+			}			
+		},
+		
+		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
+			if(ifGenerationMatch && (knownGeneration!==undefined)){
+				await fs.mkdir(lockPath);
+				try {
+					let currentGen;
+					try{
+						currentGen = fmtGeneration(await fs.stat(path,{bigint:true}));						 
+						if (currentGen !== knownGeneration) {
+							const error={
+								code:412,
+								message:`generation miss-match expected:${knownGeneration} vs actual:${currentGen}`
+							};
+							throw error;
+						};
+					}catch(err){
+						if(err.code === 'ENOENT') {//file doesn't exit
+							console.warn('generation match ignored(file does not exist)',path);
 						}else{
-							resolve(true);
-						}
-					})
-				}
-			});			
-		})
-		this.data=Buffer.from(data);
-		this.lastModified=new Date();
-	},
-	lastModified:new Date()
-});	
+							throw err;
+						};
+					};
+					await this.saveData(data,false,metadata);
+				}finally{
+					await fs.rmdir(lockPath);
+				};	
+			}else{
+				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
+				await fs.writeFile(tempPath,data,writeopt||{});
+				if(backupFreq){
+					const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
+					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
+				};
+				await fs.rename(tempPath,path);		
+				try{
+					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
+				}catch(e){
+					console.warn(e);
+					await new Promise((tout)=>setTimeout(tout,100));
+					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
+				};
+				knownData=data;//the caller is responsible of treating this data, as we are owning them
+				this.lastModified=new Date();
+			};		
+		},
+		
+		lastModified:new Date()
+	});
+};	

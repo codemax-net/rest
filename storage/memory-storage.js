@@ -20,13 +20,54 @@
 *	SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 *	
 */
-module.exports=(name,data)=>({//storage	
-	name:name,
-	data:Buffer.from(data),
-	loadData:async function(){
-		return this.data;
-	},
-	saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
-		this.data=Buffer.from(data);	
-	},
-});	
+const memData={
+	/*[name]:{
+		generation:Number,
+		data:Buffer|String
+	}*/
+};
+
+module.exports=(name,data)=>{
+	const moniker=memData[name||Symbol()]||={
+		generation:0,
+		data:data?Buffer.from(data):undefined,
+		metadata:{}
+	};
+	let knownGeneration, knownData;
+	return ({//storage	
+	
+		loadData:async function(ifGenerationNotMatch){
+			if(ifGenerationNotMatch && (knownGeneration === moniker.generation)){
+				return null;
+			}else{
+				knownData=moniker.data;
+				knownGeneration=moniker.generation;
+			};
+			return knownData;
+		},
+			
+		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
+			if(ifGenerationMatch && (knownGeneration!==undefined) && (knownGeneration!==moniker.generation)){
+				const error={
+					code:412,
+					message:`generation miss-match, storage generation:${moniker.generation} vs user generation:${knownGeneration}`
+				};
+				throw error;
+			};
+			if(metadata){
+				Object.assign(moniker.metadata,metadata)
+			};
+			knownData=moniker.data=Buffer.from(data);	
+			knownGeneration=++moniker.generation;
+		},
+		
+		//extra props specific to memory storage
+		name,
+		get data(){
+			return moniker.data
+		},
+		set data(value){
+			moniker.data=value
+		}		
+	});
+};	
