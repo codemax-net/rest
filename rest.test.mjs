@@ -192,22 +192,23 @@ async function runTests(storageType,runSeq){
 	app.use('/colors',colorAPI);
 
 	const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
-	const arrayStorage=require(storageType)('./.list.json');
-	arrayStorage.saveData(JSON.stringify(array_json));
+	const arrayStorage=require(storageType)('./.array.json');
+	await arrayStorage.saveData(JSON.stringify(array_json));
 	
 	const arrayAPI=await restApiInit(
-		require(storageType)('./.list.json'),//make sure it is clear that the api owns it, that's why we pass it as a parameter directly
+		require(storageType)('./.array.json'),//make sure it is clear that the api owns it, that's why we pass it as a parameter directly
 		[,,
 			jpath.either(undefined,null,{
 				id	:jpath.ID(),
 				name:String
 			})
-		]);
+		]
+	);
 	app.use('/list',arrayAPI);
 
 	const server=app.listen(0);
 	const local_server_addr=`http://localhost:${server.address().port}`;
-		try{
+	try{
 		
 
 		console.log('Testing API');

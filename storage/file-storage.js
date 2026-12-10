@@ -142,15 +142,10 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					}
 				};
 				await fs.rename(tempPath,path);		
+				const lastModified=new Date();
+				knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
 				knownData=data;//the caller should not modify anymore this data, as we are owning them
-				try{
-					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
-				}catch(e){
-					console.warn(e);
-					await new Promise((tout)=>setTimeout(tout,100));
-					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
-				}
-				this.lastModified=new Date();
+				this.lastModified=lastModified;
 			};		
 		},
 		
