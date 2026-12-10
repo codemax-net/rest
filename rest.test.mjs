@@ -376,12 +376,12 @@ async function runTests(storageType,runSeq){
 				}
 			);
 			
-			false && await asyncAssertFalse('Testing array get',async function(){	
+			await asyncAssertFalse('Testing array get',async function(){	
 				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
 				return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
 			});
 
-			false && await asyncAssertFalse('Testing array delete',async function(){	
+			await asyncAssertFalse('Testing array delete',async function(){	
 				console.log(await fetchWithRecoveryFrom412( `${local_server_addr}/list`).then(res=>res.json()));
 				
 				const firstDelete =await fetchWithRecoveryFrom412(`${local_server_addr}/list/0`,{method:'DELETE'});

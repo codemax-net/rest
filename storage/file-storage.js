@@ -31,7 +31,7 @@ const dateToTimestampStr=(date,backupFreq)=>(date??new Date()).toISOString().sub
 /**
 	backupFreq:	0:never, 1:monthly, 2:daily, 3:hour, 4:min, 5:sec
 **/
-module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=0)=>{//storage	
+module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage	
 	let knownGeneration,knownData;
 	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
 	const lockPath = `${path}.lock`;			
@@ -131,11 +131,25 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=0)=>{//storage
 						console.warn('failed to take backup to',path);
 					}
 				}else{
-					await fs.rm(path);
+					try{
+						await fs.rm(tempPath,path);	
+					}catch(e){
+						if(err.code === 'ENOENT'){
+							console.warn(path,'does not exit');
+						}else{
+							throw e;//this is serious.. if we can not delete the file then it means some other process is not compliant with our lock
+						}
+					}
 				};
 				await fs.rename(tempPath,path);		
 				knownData=data;//the caller should not modify anymore this data, as we are owning them
-				knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
+				try{
+					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
+				}catch(e){
+					console.warn(e);
+					await new Promise((tout)=>setTimeout(tout,100));
+					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
+				}
 				this.lastModified=new Date();
 			};		
 		},
