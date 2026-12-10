@@ -36,7 +36,7 @@ const FG_GREEN 	='\x1b[32m';
 const FG_YELLOW	='\x1b[33m'	, FG_YELLOW_BRIGHT	='\x1b[93m';
 const FG_BLUE  	='\x1b[34m'	, FG_BLUE_BRIGHT	='\x1b[94m';
 
-async function runTests(storageType,storageCase){
+async function runTests(storageType,runSeq){
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
 	console.log(FG_GREEN,'='.repeat(75),FG_RESET);
@@ -62,7 +62,7 @@ async function runTests(storageType,storageCase){
 			title=undefined;
 		};
 		console.log('');
-		title=`T${storageCase}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
+		title=`T${runSeq}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
 		if(title){
 			console.log(FG_YELLOW,title,FG_RESET);		
 		};
@@ -100,7 +100,7 @@ async function runTests(storageType,storageCase){
 			title=undefined;
 		};
 		console.log('');
-		title=`T${storageCase}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
+		title=`T${runSeq}.${++testCase}:: ${title??''} - [${storageType} @ ${local_server_addr}]`;
 		if(title){
 			console.log(FG_YELLOW,title,FG_RESET);		
 		};
@@ -126,10 +126,6 @@ async function runTests(storageType,storageCase){
 	app.use(express.text({limit: '50kb', type:'text/*'})); // for parsing text/plain 
 	app.use(express.json({limit: '4mb',strict:false})); // for parsing application/json 
 	app.use(express.urlencoded({limit: '4mb',extended:true}));
-	app.listen(3030+storageCase);
-	
-	const local_server_addr=`http://localhost:${3030+storageCase}`;
-
 
 	
 	async function fetchWithRecoveryFrom412(method,options,attempts=10){
@@ -195,758 +191,784 @@ async function runTests(storageType,storageCase){
 	
 	app.use('/colors',colorAPI);
 
-
-	console.log('Testing API');
-
+	const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
+	const arrayStorage=require(storageType)('./.list.json');
+	arrayStorage.saveData(JSON.stringify(array_json));
 	
-	if(1){
+	const arrayAPI=await restApiInit(
+		require(storageType)('./.list.json'),//make sure it is clear that the api owns it, that's why we pass it as a parameter directly
+		[,,
+			jpath.either(undefined,null,{
+				id	:jpath.ID(),
+				name:String
+			})
+		]);
+	app.use('/list',arrayAPI);
 
-		await resetStorage("{}");//empty the storage
-		await asyncAssertFalse('Testing GET after external change',()=>{},async function(){	
-			const res=await fetch( `${local_server_addr}/colors` ,{
-				method	:'GET',
-			});
-			return resStatusIfNot(res,200);
-		});
-		
-		await resetStorage();
-		await asyncAssertFalse('Testing get',()=>{},async function(){	
-			const res=await fetch( `${local_server_addr}/colors` );		
-			return jpath.valueTest(colors_json)(await res.json()) 		 || //verify response has the data
-					resStatusIfNot(res,200);
-		});
-		
-		await asyncAssertFalse('Testing get with dataset root path',async function(){	
-			colorAPI.datasetRootPath='red/rgb';
-			colorAPI.authorizationCheck=(req,res,next)=>{
-				const {path,query}=req[colorAPI.sRestPathAndFilter];
-				console.log(path);
-				next();
-			};
-			const res1=await fetch( `${local_server_addr}/colors/red/rgb` );
-			const res2=await fetch( `${local_server_addr}/colors/0` );
-			const res3=await fetch( `${local_server_addr}/colors/` );
-			colorAPI.authorizationCheck=undefined;
-			colorAPI.datasetRootPath='';
-			console.log(res1.status,res2.status,res3.status);//,await res2.text(),await res3.text());
-			return  resStatusIfNot(res1,404) ||
-					resStatusIfNot(res2,200) ||
-					resStatusIfNot(res3,200) ||
-					jpath.valueTest(colors_json.red.rgb[0])(await res2.text())||
-					jpath.valueTest(colors_json.red.rgb)(await res3.json());				
-		});
+	const server=app.listen(0);
+	const local_server_addr=`http://localhost:${server.address().port}`;
+		try{
 		
 
-		await asyncAssertFalse('Testing GET with path',async function(){	
-			const res=await fetch( `${local_server_addr}/colors/red` );
-			return jpath.valueTest(colors_json)(await reloadStorage()) || 
-					jpath.valueTest(colors_json.red)(await res.json()) || 
-					resStatusIfNot(res,200);
-		});
+		console.log('Testing API');
 
-		await asyncAssertFalse('Testing GET with filters',async function(){	
-			const res=await fetch( `${local_server_addr}/colors?id=red&id=blue` );
-			//console.log(response);
-			return jpath.valueTest([colors_json.red,colors_json.blue])(await res.json()) || resStatusIfNot(res,200);
-		});
-
-
-		await asyncAssertFalse('Testing GET with filter',async function(){	
-			const res=await fetch( `${local_server_addr}/colors?rgb=${encodeURIComponent('255,0,0')}` );
-			return jpath.valueTest(colors_json)(await reloadStorage()) || 
-					jpath.valueTest([colors_json.red])(await res.json()) || 
-					resStatusIfNot(res,200);
-		});
 		
-		//
-		await asyncAssertFalse('Testing PUT',
-			expOutcome=>{
-				expOutcome.red.description='nice color';
-			},
-			async function(){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
-					method	:'PUT',
-					headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
-					body	:'nice color'	
+		if(1){
+
+			await resetStorage("{}");//empty the storage
+			await asyncAssertFalse('Testing GET after external change',()=>{},async function(){	
+				const res=await fetch( `${local_server_addr}/colors` ,{
+					method	:'GET',
 				});
-				return jpath.valueTest('nice color')(await res.json()) || resStatusIfNot(res,201);
-			}
-		);	
-
-		//
-		await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
-			const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
-				body	:'very nice color'	
-			});
-			return jpath.valueTest({
-				status:204,
-				location:'/colors/red/description',
-			})({
-				status:response.status,
-				location:response.headers.get('location'),
-			});
-		});	
-
-
-		//
-		await asyncAssertTrue('Testing PUT / can replace dataset',async function(){	
-			const oldData=JSON.stringify(colors_json);
-			const newData=JSON.stringify({
-				"x":{
-					"id" :"x",
-					"hex":"#ff0000",
-					"rgb":[255,0,0],
-					"hsl":[0,100,50]
-				}
-			});
-			const r1=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:newData
-			});
-			const r2=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:oldData
-			});
-			const r3=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'GET',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-			});
-			return !resStatusIfNot(r1,201) && !resStatusIfNot(r2,201) && !resStatusIfNot(r3,200)							 
-				&& (await r1.text()==newData) && (await r2.text()==oldData) && (await r3.text()==oldData);
-		});	
-
-
-		//
-		const yellow={id:'yellow',hex:'#ffff00',rgb:[255,255,0],hsl:[60,100,50]};
-		await asyncAssertFalse('Testing POST',expOutcome=>{
-				expOutcome.yellow=yellow;
-			},
-			async function(expOutcome){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-					method	:'POST',
-					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-					body	:JSON.stringify(yellow)
-				});
-				return jpath.valueTest(expOutcome.yellow)(await res.json()) || resStatusIfNot(res,201);
-			}
-		);
-
-		//
-		const gray={id:'#101010',hex:'#101010',rgb:[16,16,16],hsl:[60,100,50]};
-		await asyncAssertFalse('Testing POST',expOutcome=>{
-				expOutcome['#101010']=gray;
-				delete gray.id;//auto ID should recreate it and the REST should return the location after the validator choice of id 
-			},
-			async function(expOutcome){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-					method	:'POST',
-					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-					body	:JSON.stringify(gray)
-				});
-				return jpath.valueTest(expOutcome['#101010'])(await res.json()) || resStatusIfNot(res,201)
-					|| (res.headers.get('location')!=`/colors/${encodeURIComponent('#101010')}`);
-			}
-		);
-
-		//
-		await asyncAssertFalse('Testing DELETE',expOutcome=>{
-				expOutcome.yellow=undefined;
-			},
-			async function(){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow` ,{method:'DELETE'});
-				return resStatusIfNot(res,204);
-			}
-		);
-		
-		const array_json=[{name:"alpha"},{name:"beta"},{name:"gamma"}];
-		const arrayStorage=require(storageType)('./.list.json');
-		arrayStorage.saveData(JSON.stringify(array_json));
-		
-		const arrayAPI=await restApiInit(
-			require(storageType)('./.list.json'),//make sure it is clear that the api owns it, that's why we pass it as a parameter directly
-			[,,
-				jpath.either(undefined,null,{
-					id	:jpath.ID(),
-					name:String
-				})
-			]);
-		app.use('/list',arrayAPI);
-
-
-		false && await asyncAssertFalse('Testing array get',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
-			return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
-		});
-
-		false && await asyncAssertFalse('Testing array delete',async function(){	
-			console.log(await fetchWithRecoveryFrom412( `${local_server_addr}/list`).then(res=>res.json()));
-			
-			const firstDelete =await fetchWithRecoveryFrom412(`${local_server_addr}/list/0`,{method:'DELETE'});
-			//we should get [beta,gamma]
-			
-			const secondDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/1`,{method:'DELETE'});
-			//we should get [beta]
-			
-			const thirdDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/2`,{method:'DELETE'});
-			//we should get a 404 (the list doesn't have item[2] any more)
-			
-			const finalState=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
-			
-			return resStatusIfNot(firstDelete,204) || resStatusIfNot(secondDelete,204) || resStatusIfNot(thirdDelete,404) ||
-					jpath.valueTest([array_json[1]])(await finalState.json());
-		});
-		
-		
-
-		//
-		await asyncAssertFalse('Testing PATCH',async function(){	
-			const patch={
-				description:'nice color',
-				composition:'mostly red'
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
-			});	
-			const colors=await reloadStorage();
-			return jpath.all(colors.red,patch)(await res.json()) || resStatusIfNot(res,200);
-		});
-
-		await asyncAssertFalse('Testing PATCH with filter',async function(){	
-			const patch={
-				description:'very nice color',
-				composition:'primary'
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors?id=red&id=green` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
+				return resStatusIfNot(res,200);
 			});
 			
-			const colors=await reloadStorage();
-											
-			return  jpath.all([colors.red,colors.green],[,,patch])(await res.json()) || resStatusIfNot(res,200);
-		});
-
-		await asyncAssertFalse('Testing PATCH with multiple items',async function(){	
-			const patch={
-				'green':{rating:20},
-				'red'  :{rating:10},
-				'blue' :{rating:15}
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
+			await resetStorage();
+			await asyncAssertFalse('Testing get',()=>{},async function(){	
+				const res=await fetch( `${local_server_addr}/colors` );		
+				return jpath.valueTest(colors_json)(await res.json()) 		 || //verify response has the data
+						resStatusIfNot(res,200);
 			});
 			
-			const colors=await reloadStorage();
-			return jpath.all(colors,patch)(await res.json()) || resStatusIfNot(res,200);
-							 
-		});
-
-		await asyncAssertFalse('Testing PATCH with request Prefer header return=minimal',async function(){	
-			const patch={
-				'green':{rating:20},
-				'red'  :{rating:10},
-				'blue' :{rating:15}
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Prefer': 'return=minimal,foo,bar'},
-				body	:JSON.stringify(patch)
-			});
-			const statusError=resStatusIfNot(res,204);
-			if(statusError){
-				return statusError;
-			}
-			const url=`${local_server_addr}${res.headers.get('location')}`;
-			const representation=await fetchWithRecoveryFrom412(url);
-			const colors=await reloadStorage();
-			return jpath.all(colors,patch)(await representation.json()) || resStatusIfNot(representation,200);
-							 
-		});
-
-
-		await asyncAssertFalse('Testing PATCH with multiple items(delete properties)',async function(){	
-			const patch={
-				'green':{rating:null},
-				'red'  :{rating:null},
-				'blue' :{rating:null}
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
-			});
-			
-			const colors=await reloadStorage();
-											
-			return jpath.all(colors,{
-				'*':{
-					rating:undefined
-				}
-			})(await res.json()) || resStatusIfNot(res,200);
-		});
-
-		await asyncAssertFalse('Testing PATCH with array items(as per rfc7386)',async function(){	
-			const patch={
-				'green':{ratings:[10,20,30]},
-				'red'  :{ratings:[11,21,31]},
-				'blue' :{ratings:[12,22,32]}
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
-			});
-			
-			const colors=await reloadStorage();
-			return jpath.all(colors,patch)(await res.json()) || resStatusIfNot(res,200);
-							 
-		});
-
-		await asyncAssertFalse('Testing PATCH with array items(as per rfc7386)',async function(){	
-			const patch={
-				'green':{ratings:[110,120]},
-				'red'  :{ratings:[111,121]},
-				'blue' :{ratings:[112,122]}
-			};
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-				body	:JSON.stringify(patch)
-			});
-			
-			const colors=await reloadStorage();
-											
-			return jpath.all(colors,{
-				'green':{ratings:jpath.limit([110,120],2)},
-				'red'  :{ratings:jpath.limit([111,121],2)},
-				'blue' :{ratings:jpath.limit([112,122],2)}
-			})(await res.json()) || resStatusIfNot(res,200);
-		});
-
-
-		//
-		await asyncAssertFalse('Testing MOVE with json',expOutcome=>{
-				expOutcome.redish=expOutcome.red;
-				expOutcome.redish.id='redish';
-				delete expOutcome.red;
-			},
-			async function(expOutcome){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
-					method	:'MOVE',
-					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-					body	:JSON.stringify({id:'redish'})
-				});					   
-				return jpath.valueTest(expOutcome.redish)(await res.json()) ||  resStatusIfNot(res,200);
-		});
-		//
-		await asyncAssertFalse('Testing MOVE with plaintext',expOutcome=>{
-				expOutcome.red=expOutcome.redish;
-				expOutcome.red.id='red';
-				delete expOutcome.redish;
-			},async function(expOutcome){	
-				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/redish` ,{
-					method	:'MOVE',
-					headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
-					body	:'red'
-				});
-				return jpath.valueTest(expOutcome.red)(await res.json()) || resStatusIfNot(res,200);
-		});
-
-		//
-		await asyncAssertFalse('Testing MOVE on existing destination',()=>{},async function(expOutcome){	
-			//should return 409 because red exists	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
-				method	:'MOVE',
-				headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
-				body	:'green'
-			});
-			return jpath.valueTest(expOutcome.green)(await res.json()) || resStatusIfNot(res,409) ; 	
-		});
-
-
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'POST',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
-				body	:JSON.stringify({
-					"id" :"orange",
-					"hex":"#ffa500",
-					"rgb":[255,170,0],
-					"hsl":[40,100,50]
-				})
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==412;
-		});
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
-				method	:'POST',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
-				body	:JSON.stringify({
-					"id" :"orange",
-					"hex":"#ffa500",
-					"rgb":[255,170,0],
-					"hsl":[40,100,50]
-				})
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==201;
-		});
-
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
-				body	:JSON.stringify({
-					description:"nice orange"
-				})
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==412;
-		});
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
-				body	:JSON.stringify({
-					description:"nice orange"
-				})
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==200;
-		});
-
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
-				body	:"#ffaa00"
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==412;
-		});
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
-				body	:"#ffaa00"
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==200;
-		});
-
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetch( `${local_server_addr}/colors/orange` ,{
-				method	:'MOVE',
-				headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
-				body	:"oranje"
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==412;
-		});
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetch( `${local_server_addr}/colors/orange` ,{
-				method	:'MOVE',
-				headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
-				body	:"oranje"
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==200;
-		});
-
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetch( `${local_server_addr}/colors/oranje` ,{
-				method	:'DELETE',
-				headers	:{'If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==412;
-		});
-		await asyncAssertTrue('Testing if-unmodified-since',async function(){	
-			const res=await fetch( `${local_server_addr}/colors/oranje` ,{
-				method	:'DELETE',
-				headers	:{'If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
-			});
-			console.log(res.message||(res.status + ' ' + res.statusText));
-			return res.status==204;
-		});
-
-		//
-		await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
-			const description='super nice color';
-			const tstColors=await reloadStorage()
-			tstColors.red.description='super nice color';
-			
-			const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
-				body	:description		
-			});
-			const newColors=await reloadStorage()
-			return jpath.valueTest(tstColors)(newColors) || jpath.valueTest({
-				status:204,
-				location:'/colors/red/description',
-				length:jpath.either(0,null,undefined,'')
-			})({
-				status:response.status,
-				location:response.headers.get('location'),
-				length	:response.headers.get('Content-Length')
-			});
-		});	
-		
-	}
-
-	if(1){//Authorization & concurrency tests
-		await resetStorage();//empty the storage
-		await asyncAssertFalse('Testing GET after external change',async function(){	
-			const res=await fetch( `${local_server_addr}/colors` ,{
-				method	:'GET',
-			});
-			return (await res.text()!='{}') && resStatusIfNot(res,200);
-		});
-		
-		await asyncAssertFalse('Testing PUT with authorization & concurrency  check',
-			expOutcome=>{
-				['red','blue','green'].forEach(color=>{
-					expOutcome[color].private=(color=='red')||undefined;
-					expOutcome[color].public =true;
-				});
-			},
-			async function(){	
+			await asyncAssertFalse('Testing get with dataset root path',async function(){	
+				colorAPI.datasetRootPath='red/rgb';
 				colorAPI.authorizationCheck=(req,res,next)=>{
 					const {path,query}=req[colorAPI.sRestPathAndFilter];
-					switch(path[0]){
-						case 'red':
-							next();
-							break;
-						default:
-							if(path[1]==='public'){
-								next();
-							}else{
-								res.status(401).end();//unauthorized to write in anything but red, or description of any color
-							}
-					};
+					console.log(path);
+					next();
 				};
-				const errors=await Promise.allSettled(['red','blue','green'].flatMap((color,i)=>['private','public'].map(access=>
-					fetchWithRecoveryFrom412( `${local_server_addr}/colors/${color}/${access}` ,{
-						method	:'PUT',
-						headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
-						body	:'true'
-					}).then(res=>{
-						const err=resStatusIfNot(res,((color=='red')||(access=='public'))?201:401);
-						if(!err){
-							res.text().then(text=>console.log(`${color}/${access}:"${text}"`,res.status));
-						};
-						return err;
-					})
-				)));
+				const res1=await fetch( `${local_server_addr}/colors/red/rgb` );
+				const res2=await fetch( `${local_server_addr}/colors/0` );
+				const res3=await fetch( `${local_server_addr}/colors/` );
 				colorAPI.authorizationCheck=undefined;
-				return errors.some(error=>error.value)?errors:false;
-			}
-		);	
-				
-		await asyncAssertFalse('Testing POST with authorization & concurrency check',
-			expOutcome=>{
-				'ace'.split('').forEach(letter=>{
-					expOutcome[letter]={
-						id:letter,
-						hex:`#${letter.repeat(6)}`,
-						rgb:[1,2,3],
-						hsl:[1,2,3]
-					};
+				colorAPI.datasetRootPath='';
+				console.log(res1.status,res2.status,res3.status);//,await res2.text(),await res3.text());
+				return  resStatusIfNot(res1,404) ||
+						resStatusIfNot(res2,200) ||
+						resStatusIfNot(res3,200) ||
+						jpath.valueTest(colors_json.red.rgb[0])(await res2.text())||
+						jpath.valueTest(colors_json.red.rgb)(await res3.json());				
+			});
+			
+
+			await asyncAssertFalse('Testing GET with path',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/red` );
+				return jpath.valueTest(colors_json)(await reloadStorage()) || 
+						jpath.valueTest(colors_json.red)(await res.json()) || 
+						resStatusIfNot(res,200);
+			});
+
+			await asyncAssertFalse('Testing GET with filters',async function(){	
+				const res=await fetch( `${local_server_addr}/colors?id=red&id=blue` );
+				//console.log(response);
+				return jpath.valueTest([colors_json.red,colors_json.blue])(await res.json()) || resStatusIfNot(res,200);
+			});
+
+
+			await asyncAssertFalse('Testing GET with filter',async function(){	
+				const res=await fetch( `${local_server_addr}/colors?rgb=${encodeURIComponent('255,0,0')}` );
+				return jpath.valueTest(colors_json)(await reloadStorage()) || 
+						jpath.valueTest([colors_json.red])(await res.json()) || 
+						resStatusIfNot(res,200);
+			});
+			
+			//
+			await asyncAssertFalse('Testing PUT',
+				expOutcome=>{
+					expOutcome.red.description='nice color';
+				},
+				async function(){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
+						method	:'PUT',
+						headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
+						body	:'nice color'	
+					});
+					return jpath.valueTest('nice color')(await res.json()) || resStatusIfNot(res,201);
+				}
+			);	
+
+			//
+			await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
+				const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
+					body	:'very nice color'	
 				});
-			},
-			async function(expOutcome){	
-				colorAPI.authorizationCheck=(req,res,next)=>{
-					const authToken=req.headers['x-auth-token'];
-					switch(authToken){
-						case 'a':case 'c':case 'e':
-							next();
-							break;
-						default:
-							res.status(401).end();//unauthorized to write in anything but red, or description of any color
-					};
-				};
-				const errors=await Promise.allSettled('abcdef'.split('').map(letter=>
-					fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+				return jpath.valueTest({
+					status:204,
+					location:'/colors/red/description',
+				})({
+					status:response.status,
+					location:response.headers.get('location'),
+				});
+			});	
+
+
+			//
+			await asyncAssertTrue('Testing PUT / can replace dataset',async function(){	
+				const oldData=JSON.stringify(colors_json);
+				const newData=JSON.stringify({
+					"x":{
+						"id" :"x",
+						"hex":"#ff0000",
+						"rgb":[255,0,0],
+						"hsl":[0,100,50]
+					}
+				});
+				const r1=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:newData
+				});
+				const r2=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:oldData
+				});
+				const r3=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'GET',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+				});
+				return !resStatusIfNot(r1,201) && !resStatusIfNot(r2,201) && !resStatusIfNot(r3,200)							 
+					&& (await r1.text()==newData) && (await r2.text()==oldData) && (await r3.text()==oldData);
+			});	
+
+
+			//
+			const yellow={id:'yellow',hex:'#ffff00',rgb:[255,255,0],hsl:[60,100,50]};
+			await asyncAssertFalse('Testing POST',expOutcome=>{
+					expOutcome.yellow=yellow;
+				},
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
 						method	:'POST',
-						headers	:{'Content-Type': 'application/json','Accept': 'application/json', 'x-auth-token' : letter},
-						body	:JSON.stringify({
+						headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+						body	:JSON.stringify(yellow)
+					});
+					return jpath.valueTest(expOutcome.yellow)(await res.json()) || resStatusIfNot(res,201);
+				}
+			);
+
+			//
+			const gray={id:'#101010',hex:'#101010',rgb:[16,16,16],hsl:[60,100,50]};
+			await asyncAssertFalse('Testing POST',expOutcome=>{
+					expOutcome['#101010']=gray;
+					delete gray.id;//auto ID should recreate it and the REST should return the location after the validator choice of id 
+				},
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+						method	:'POST',
+						headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+						body	:JSON.stringify(gray)
+					});
+					return jpath.valueTest(expOutcome['#101010'])(await res.json()) || resStatusIfNot(res,201)
+						|| (res.headers.get('location')!=`/colors/${encodeURIComponent('#101010')}`);
+				}
+			);
+
+			//
+			await asyncAssertFalse('Testing DELETE',expOutcome=>{
+					expOutcome.yellow=undefined;
+				},
+				async function(){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow` ,{method:'DELETE'});
+					return resStatusIfNot(res,204);
+				}
+			);
+			
+			false && await asyncAssertFalse('Testing array get',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
+				return jpath.valueTest(array_json)(await res.json()) || resStatusIfNot(res,200);
+			});
+
+			false && await asyncAssertFalse('Testing array delete',async function(){	
+				console.log(await fetchWithRecoveryFrom412( `${local_server_addr}/list`).then(res=>res.json()));
+				
+				const firstDelete =await fetchWithRecoveryFrom412(`${local_server_addr}/list/0`,{method:'DELETE'});
+				//we should get [beta,gamma]
+				
+				const secondDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/1`,{method:'DELETE'});
+				//we should get [beta]
+				
+				const thirdDelete=await fetchWithRecoveryFrom412(`${local_server_addr}/list/2`,{method:'DELETE'});
+				//we should get a 404 (the list doesn't have item[2] any more)
+				
+				const finalState=await fetchWithRecoveryFrom412( `${local_server_addr}/list/`);
+				
+				return resStatusIfNot(firstDelete,204) || resStatusIfNot(secondDelete,204) || resStatusIfNot(thirdDelete,404) ||
+						jpath.valueTest([array_json[1]])(await finalState.json());
+			});
+			
+			
+
+			//
+			await asyncAssertFalse('Testing PATCH',async function(){	
+				const patch={
+					description:'nice color',
+					composition:'mostly red'
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});	
+				const colors=await reloadStorage();
+				return jpath.all(colors.red,patch)(await res.json()) || resStatusIfNot(res,200);
+			});
+
+			await asyncAssertFalse('Testing PATCH with filter',async function(){	
+				const patch={
+					description:'very nice color',
+					composition:'primary'
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors?id=red&id=green` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});
+				
+				const colors=await reloadStorage();
+												
+				return  jpath.all([colors.red,colors.green],[,,patch])(await res.json()) || resStatusIfNot(res,200);
+			});
+
+			await asyncAssertFalse('Testing PATCH with multiple items',async function(){	
+				const patch={
+					'green':{rating:20},
+					'red'  :{rating:10},
+					'blue' :{rating:15}
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});
+				
+				const colors=await reloadStorage();
+				return jpath.all(colors,patch)(await res.json()) || resStatusIfNot(res,200);
+								 
+			});
+
+			await asyncAssertFalse('Testing PATCH with request Prefer header return=minimal',async function(){	
+				const patch={
+					'green':{rating:20},
+					'red'  :{rating:10},
+					'blue' :{rating:15}
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Prefer': 'return=minimal,foo,bar'},
+					body	:JSON.stringify(patch)
+				});
+				const statusError=resStatusIfNot(res,204);
+				if(statusError){
+					return statusError;
+				}
+				const url=`${local_server_addr}${res.headers.get('location')}`;
+				const representation=await fetchWithRecoveryFrom412(url);
+				const colors=await reloadStorage();
+				return jpath.all(colors,patch)(await representation.json()) || resStatusIfNot(representation,200);
+								 
+			});
+
+
+			await asyncAssertFalse('Testing PATCH with multiple items(delete properties)',async function(){	
+				const patch={
+					'green':{rating:null},
+					'red'  :{rating:null},
+					'blue' :{rating:null}
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});
+				
+				const colors=await reloadStorage();
+												
+				return jpath.all(colors,{
+					'*':{
+						rating:undefined
+					}
+				})(await res.json()) || resStatusIfNot(res,200);
+			});
+
+			await asyncAssertFalse('Testing PATCH with array items(as per rfc7386)',async function(){	
+				const patch={
+					'green':{ratings:[10,20,30]},
+					'red'  :{ratings:[11,21,31]},
+					'blue' :{ratings:[12,22,32]}
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});
+				
+				const colors=await reloadStorage();
+				return jpath.all(colors,patch)(await res.json()) || resStatusIfNot(res,200);
+								 
+			});
+
+			await asyncAssertFalse('Testing PATCH with array items(as per rfc7386)',async function(){	
+				const patch={
+					'green':{ratings:[110,120]},
+					'red'  :{ratings:[111,121]},
+					'blue' :{ratings:[112,122]}
+				};
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+					body	:JSON.stringify(patch)
+				});
+				
+				const colors=await reloadStorage();
+												
+				return jpath.all(colors,{
+					'green':{ratings:jpath.limit([110,120],2)},
+					'red'  :{ratings:jpath.limit([111,121],2)},
+					'blue' :{ratings:jpath.limit([112,122],2)}
+				})(await res.json()) || resStatusIfNot(res,200);
+			});
+
+
+			//
+			await asyncAssertFalse('Testing MOVE with json',expOutcome=>{
+					expOutcome.redish=expOutcome.red;
+					expOutcome.redish.id='redish';
+					delete expOutcome.red;
+				},
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
+						method	:'MOVE',
+						headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+						body	:JSON.stringify({id:'redish'})
+					});					   
+					return jpath.valueTest(expOutcome.redish)(await res.json()) ||  resStatusIfNot(res,200);
+			});
+			//
+			await asyncAssertFalse('Testing MOVE with plaintext',expOutcome=>{
+					expOutcome.red=expOutcome.redish;
+					expOutcome.red.id='red';
+					delete expOutcome.redish;
+				},async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/redish` ,{
+						method	:'MOVE',
+						headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
+						body	:'red'
+					});
+					return jpath.valueTest(expOutcome.red)(await res.json()) || resStatusIfNot(res,200);
+			});
+
+			//
+			await asyncAssertFalse('Testing MOVE on existing destination',()=>{},async function(expOutcome){	
+				//should return 409 because red exists	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
+					method	:'MOVE',
+					headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
+					body	:'green'
+				});
+				return jpath.valueTest(expOutcome.green)(await res.json()) || resStatusIfNot(res,409) ; 	
+			});
+
+
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'POST',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
+					body	:JSON.stringify({
+						"id" :"orange",
+						"hex":"#ffa500",
+						"rgb":[255,170,0],
+						"hsl":[40,100,50]
+					})
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==412;
+			});
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+					method	:'POST',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
+					body	:JSON.stringify({
+						"id" :"orange",
+						"hex":"#ffa500",
+						"rgb":[255,170,0],
+						"hsl":[40,100,50]
+					})
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==201;
+			});
+
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
+					body	:JSON.stringify({
+						description:"nice orange"
+					})
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==412;
+			});
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange` ,{
+					method	:'PATCH',
+					headers	:{'Content-Type': 'application/json','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
+					body	:JSON.stringify({
+						description:"nice orange"
+					})
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==200;
+			});
+
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
+					body	:"#ffaa00"
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==412;
+			});
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/orange/hex` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
+					body	:"#ffaa00"
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==200;
+			});
+
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/orange` ,{
+					method	:'MOVE',
+					headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
+					body	:"oranje"
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==412;
+			});
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/orange` ,{
+					method	:'MOVE',
+					headers	:{'Content-Type': 'text/plain','Accept': 'application/json','If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
+					body	:"oranje"
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==200;
+			});
+
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/oranje` ,{
+					method	:'DELETE',
+					headers	:{'If-Unmodified-Since':new Date(Date.now()-60000).toGMTString()},
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==412;
+			});
+			await asyncAssertTrue('Testing if-unmodified-since',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/oranje` ,{
+					method	:'DELETE',
+					headers	:{'If-Unmodified-Since':new Date(Date.now()+60000).toGMTString()},
+				});
+				console.log(res.message||(res.status + ' ' + res.statusText));
+				return res.status==204;
+			});
+
+			//
+			await asyncAssertFalse('Testing PUT with Prefer header, return=minimal',async function(){	
+				const description='super nice color';
+				const tstColors=await reloadStorage()
+				tstColors.red.description='super nice color';
+				
+				const response=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red/description` ,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'text/plain','Prefer': 'return=minimal,foo,bar'},
+					body	:description		
+				});
+				const newColors=await reloadStorage()
+				return jpath.valueTest(tstColors)(newColors) || jpath.valueTest({
+					status:204,
+					location:'/colors/red/description',
+					length:jpath.either(0,null,undefined,'')
+				})({
+					status:response.status,
+					location:response.headers.get('location'),
+					length	:response.headers.get('Content-Length')
+				});
+			});	
+			
+		}
+
+		if(1){//Authorization & concurrency tests
+			await resetStorage();//empty the storage
+			await asyncAssertFalse('Testing GET after external change',async function(){	
+				const res=await fetch( `${local_server_addr}/colors` ,{
+					method	:'GET',
+				});
+				return (await res.text()!='{}') && resStatusIfNot(res,200);
+			});
+			
+			await asyncAssertFalse('Testing PUT with authorization & concurrency  check',
+				expOutcome=>{
+					['red','blue','green'].forEach(color=>{
+						expOutcome[color].private=(color=='red')||undefined;
+						expOutcome[color].public =true;
+					});
+				},
+				async function(){	
+					colorAPI.authorizationCheck=(req,res,next)=>{
+						const {path,query}=req[colorAPI.sRestPathAndFilter];
+						switch(path[0]){
+							case 'red':
+								next();
+								break;
+							default:
+								if(path[1]==='public'){
+									next();
+								}else{
+									res.status(401).end();//unauthorized to write in anything but red, or description of any color
+								}
+						};
+					};
+					const errors=await Promise.allSettled(['red','blue','green'].flatMap((color,i)=>['private','public'].map(access=>
+						fetchWithRecoveryFrom412( `${local_server_addr}/colors/${color}/${access}` ,{
+							method	:'PUT',
+							headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
+							body	:'true'
+						}).then(res=>{
+							const err=resStatusIfNot(res,((color=='red')||(access=='public'))?201:401);
+							if(!err){
+								res.text().then(text=>console.log(`${color}/${access}:"${text}"`,res.status));
+							};
+							return err;
+						})
+					)));
+					colorAPI.authorizationCheck=undefined;
+					return errors.some(error=>error.value)?errors:false;
+				}
+			);	
+					
+			await asyncAssertFalse('Testing POST with authorization & concurrency check',
+				expOutcome=>{
+					'ace'.split('').forEach(letter=>{
+						expOutcome[letter]={
 							id:letter,
 							hex:`#${letter.repeat(6)}`,
 							rgb:[1,2,3],
 							hsl:[1,2,3]
+						};
+					});
+				},
+				async function(expOutcome){	
+					colorAPI.authorizationCheck=(req,res,next)=>{
+						const authToken=req.headers['x-auth-token'];
+						switch(authToken){
+							case 'a':case 'c':case 'e':
+								next();
+								break;
+							default:
+								res.status(401).end();//unauthorized to write in anything but red, or description of any color
+						};
+					};
+					const errors=await Promise.allSettled('abcdef'.split('').map(letter=>
+						fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+							method	:'POST',
+							headers	:{'Content-Type': 'application/json','Accept': 'application/json', 'x-auth-token' : letter},
+							body	:JSON.stringify({
+								id:letter,
+								hex:`#${letter.repeat(6)}`,
+								rgb:[1,2,3],
+								hsl:[1,2,3]
+							})
+						}).then(async(res)=>{
+							const err=jpath.valueTest(expOutcome[letter])(await res.json()) || resStatusIfNot(res,'ace'.indexOf(letter)<0?401:201);
+							return err;
 						})
-					}).then(async(res)=>{
-						const err=jpath.valueTest(expOutcome[letter])(await res.json()) || resStatusIfNot(res,'ace'.indexOf(letter)<0?401:201);
-						return err;
-					})
-				));
-				colorAPI.authorizationCheck=undefined;
-				return errors.some(error=>error.value)?errors:false;
-			}
-		);	
-	}
-	
-	if(1){//Security regression tests (prototype pollution & inherited property access)
-		await resetStorage();
-		await asyncAssertFalse('Testing PUT via constructor/prototype does not pollute prototype chain',(expOutcome)=>{
-			 Object.assign(expOutcome.red,JSON.parse(`{
-				 "constructor":{
-					 "prototype":{
-						 "polluted":"polluted via constructor/prototype"
+					));
+					colorAPI.authorizationCheck=undefined;
+					return errors.some(error=>error.value)?errors:false;
+				}
+			);	
+		}
+		
+		if(1){//Security regression tests (prototype pollution & inherited property access)
+			await resetStorage();
+			
+			colorAPI.allowInherited=false;
+			await asyncAssertFalse('Testing GET inherited property',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/red/toString/name` ,{
+					method	:'GET',
+				});
+				return resStatusIfNot(res,404);
+			});
+			
+			colorAPI.allowInherited=true;
+			await asyncAssertFalse('Testing GET inherited property',async function(){	
+				const res=await fetch( `${local_server_addr}/colors/red/toString/name` ,{
+					method	:'GET',
+				});
+				return (await res.json()!='toString') || resStatusIfNot(res,200);
+			});
+		
+		
+			await asyncAssertFalse('Testing PUT via constructor/prototype does not pollute prototype chain',(expOutcome)=>{
+				 Object.assign(expOutcome.red,JSON.parse(`{
+					 "constructor":{
+						 "prototype":{
+							 "polluted":"polluted via constructor/prototype"
+						 }
 					 }
-				 }
-			 }`))
-			},async function(){
-				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype/polluted`,{
+				 }`))
+				},async function(){
+					const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype/polluted`,{
+						method	:'PUT',
+						headers	:{'Content-Type': 'application/json'},
+						body	:`"polluted via constructor/prototype"`
+					});
+					return ({}.polluted) || resStatusIfNot(res,201);
+				}
+			);
+
+			await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
+					Object.assign(expOutcome.green,JSON.parse(`{
+						 "__proto__":{
+								 "polluted":"polluted via constructor/prototype"
+						 }
+					 }`));
+				},async function(){
+				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/green/__proto__`,{
 					method	:'PUT',
 					headers	:{'Content-Type': 'application/json'},
-					body	:`"polluted via constructor/prototype"`
+					body	:`{"polluted":"polluted via __proto__ path"}`
 				});
 				return ({}.polluted) || resStatusIfNot(res,201);
-			}
-		);
-
-		await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
-				Object.assign(expOutcome.green,JSON.parse(`{
-					 "__proto__":{
-							 "polluted":"polluted via constructor/prototype"
-					 }
-				 }`));
-			},async function(){
-			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/green/__proto__`,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'application/json'},
-				body	:`{"polluted":"polluted via __proto__ path"}`
+												 
 			});
-			return ({}.polluted) || resStatusIfNot(res,201);
-											 
-		});
 
-		await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
-				Object.assign(expOutcome.blue,JSON.parse(`{
-					 "__proto__":{
-							 "polluted":{
-								 "marker":{
-									 "__proto__":{
-										 "constructor":{
-											 "prototype":"polluted"
+			await asyncAssertFalse('Testing PUT on __proto__ path does not pollute prototype chain',(expOutcome)=>{
+					Object.assign(expOutcome.blue,JSON.parse(`{
+						 "__proto__":{
+								 "polluted":{
+									 "marker":{
+										 "__proto__":{
+											 "constructor":{
+												 "prototype":"polluted"
+											 }
 										 }
 									 }
 								 }
-							 }
+						 }
+					 }`));
+				},async function(){
+				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/blue/__proto__/polluted/marker`,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'application/json'},
+					body	:`{"__proto__":{
+						 "constructor":{
+							 "prototype":"polluted"
+						 }
 					 }
-				 }`));
-			},async function(){
-			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/blue/__proto__/polluted/marker`,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'application/json'},
-				body	:`{"__proto__":{
-					 "constructor":{
-						 "prototype":"polluted"
-					 }
-				 }
-				}`
-			});
-			return ({}.polluted) || resStatusIfNot(res,201) ;
-		});
-		
-		await resetStorage();//this will cause the next fetch to raise 412, because we are writing to the storage outside of the router
-		await asyncAssertFalse('Testing PUT with null does not pollute prototype chain',(expOutcome)=>{
-				Object.assign(expOutcome.red,JSON.parse(`{
-					 "constructor":{
-							 "prototype":{
-								 "toString":null
-							 }
-					 }
-				 }`));
-			},async function(){
-			const orgToString={}.toString;
-			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype`,{
-				method	:'PUT',
-				headers	:{'Content-Type': 'application/json'},
-				body	:`{"toString":null}`
+					}`
+				});
+				return ({}.polluted) || resStatusIfNot(res,201) ;
 			});
 			
-			return ({}.toString !== orgToString) || resStatusIfNot(res,201);
-		});
-
-		await asyncAssertFalse('Testing PATCH with null does not pollute prototype chain',(expOutcome)=>{
-				//patching to null should delete colors.red.toString own property (per RFC patch to null)
-			},async function(){
-			const orgToString={}.toString;
-			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red`,{
-				method	:'PATCH',
-				headers	:{'Content-Type': 'application/json'},
-				body	:`{"toString":null}`
+			await resetStorage();//this will cause the next fetch to raise 412, because we are writing to the storage outside of the router
+			await asyncAssertFalse('Testing PUT with null does not pollute prototype chain',(expOutcome)=>{
+					Object.assign(expOutcome.red,JSON.parse(`{
+						 "constructor":{
+								 "prototype":{
+									 "toString":null
+								 }
+						 }
+					 }`));
+				},async function(){
+				const orgToString={}.toString;
+				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red/constructor/prototype`,{
+					method	:'PUT',
+					headers	:{'Content-Type': 'application/json'},
+					body	:`{"toString":null}`
+				});
+				
+				return ({}.toString !== orgToString) || resStatusIfNot(res,201);
 			});
-			return ({}.toString !== orgToString) || resStatusIfNot(res,200);
-		});
 
-		await asyncAssertFalse('Testing POST does not pollute prototype chain',(expOutcome)=>{
-				expOutcome.foo=JSON.parse(`{
-					"id":"foo",
-					"hex":"#ffa500",
-					"rgb":[255,170,0],
-					"hsl":[40,100,50],			
-					"__proto__":{
-						"polluted":"polluted via body with __proto__"
-					},
-					"constructor":{
-						"prototype":{
-							"polluted":"polluted via body with constructor.prototype"
-						}
-					}
-				}`);
-			},async function(expOutcome){
-				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors`,{
-					method	:'POST',
-					headers	:{'Content-Type': 'application/json'},
-					body	:JSON.stringify(expOutcome.foo)
-				});
-				return ({}.polluted)||resStatusIfNot(res,201);
-			}
-		);
-
-		await asyncAssertFalse('Testing MOVE does not pollute prototype chain',(expOutcome)=>{
-				Object.defineProperty(expOutcome,'__proto__',{value:expOutcome.red});
-				expOutcome['__proto__'].id='__proto__';
-				delete expOutcome.red;
-			},
-			async function(){
+			await asyncAssertFalse('Testing PATCH with null does not pollute prototype chain',(expOutcome)=>{
+					//patching to null should delete colors.red.toString own property (per RFC patch to null)
+				},async function(){
+				const orgToString={}.toString;
 				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red`,{
-					method	:'MOVE',
+					method	:'PATCH',
 					headers	:{'Content-Type': 'application/json'},
-					body	:'"__proto__"'
+					body	:`{"toString":null}`
 				});
-				return ({}.polluted) || resStatusIfNot(res,200);
-			}
-		);
+				return ({}.toString !== orgToString) || resStatusIfNot(res,200);
+			});
 
-		await asyncAssertFalse('Testing DELETE does not pollute prototype chain',()=>{},async function(){
-			const orgToString=Object.prototype.toString;
-			const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/toString`,{method:'DELETE'});
-			return ({}.toString !== orgToString) || resStatusIfNot(res,404);
-		});
+			await asyncAssertFalse('Testing POST does not pollute prototype chain',(expOutcome)=>{
+					expOutcome.foo=JSON.parse(`{
+						"id":"foo",
+						"hex":"#ffa500",
+						"rgb":[255,170,0],
+						"hsl":[40,100,50],			
+						"__proto__":{
+							"polluted":"polluted via body with __proto__"
+						},
+						"constructor":{
+							"prototype":{
+								"polluted":"polluted via body with constructor.prototype"
+							}
+						}
+					}`);
+				},async function(expOutcome){
+					const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors`,{
+						method	:'POST',
+						headers	:{'Content-Type': 'application/json'},
+						body	:JSON.stringify(expOutcome.foo)
+					});
+					return ({}.polluted)||resStatusIfNot(res,201);
+				}
+			);
 
+			await asyncAssertFalse('Testing MOVE does not pollute prototype chain',(expOutcome)=>{
+					Object.defineProperty(expOutcome,'__proto__',{value:expOutcome.red});
+					expOutcome['__proto__'].id='__proto__';
+					delete expOutcome.red;
+				},
+				async function(){
+					const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/red`,{
+						method	:'MOVE',
+						headers	:{'Content-Type': 'application/json'},
+						body	:'"__proto__"'
+					});
+					return ({}.polluted) || resStatusIfNot(res,200);
+				}
+			);
+
+			await asyncAssertFalse('Testing DELETE does not pollute prototype chain',()=>{},async function(){
+				const orgToString=Object.prototype.toString;
+				const res=await fetchWithRecoveryFrom412(`${local_server_addr}/colors/toString`,{method:'DELETE'});
+				return ({}.toString !== orgToString) || resStatusIfNot(res,404);
+			});
+
+		}
+		
+	}finally{
+		const close=Promise.withResolvers();
+		server.close(close.resolve);
+		await close.promise;
+		console.log('==== end of iteration ',runSeq,' =====');
 	}
-	
-	console.log('==== end of iteration ',storageCase,' =====',)
 };
 
-for(let i=0;i<1;i++){
+for(let i=0;i<5;i++){
 	await runTests('./storage/memory-storage.js',i);
-	await runTests('./storage/file-storage.js'  ,100+i);
+	await runTests('./storage/file-storage.js'  ,i);
 }
 
 process.exit(0);

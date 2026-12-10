@@ -31,7 +31,7 @@ const dateToTimestampStr=(date,backupFreq)=>(date??new Date()).toISOString().sub
 /**
 	backupFreq:	0:never, 1:monthly, 2:daily, 3:hour, 4:min, 5:sec
 **/
-module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage	
+module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=0)=>{//storage	
 	let knownGeneration,knownData;
 	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
 	const lockPath = `${path}.lock`;			
@@ -123,11 +123,15 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 				//console.log('write',metadata?.seq);
 				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
 				await fs.writeFile(tempPath,data,writeopt||{});
-				if(backupFreq)try{
-					const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
-					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
-				}catch(e){
-					console.warn('failed to take backup to',path);
+				if(backupFreq){
+					try{
+						const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
+						await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
+					}catch(e){
+						console.warn('failed to take backup to',path);
+					}
+				}else{
+					await fs.rm(path);
 				};
 				await fs.rename(tempPath,path);		
 				knownData=data;//the caller should not modify anymore this data, as we are owning them

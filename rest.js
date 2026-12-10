@@ -97,27 +97,33 @@ const HTTPError=function(code,message){
 	this.message=message||code;
 };
 
-
 const makeCriticalSection=()=>{
-	let pending = Promise.resolve();
-	return async(taskProc, ...args) => {
-		const previous = pending;
-		const { promise, resolve } = Promise.withResolvers();
-		pending = promise;
-		await previous;
-		try {
-			if(typeof taskProc === 'function' ){
-				return await taskProc(...args);	
-			}else{//treat it as promise;
-				return await taskProc;
+    let pendingLock;
+    return async(task,...args)=>{
+        const lock=Promise.withResolvers();
+        do{
+            await pendingLock?.promise;
+            if(!pendingLock){
+                pendingLock=lock;
+            }
+        }while(pendingLock!=lock);    
+        try{
+            if(typeof task === 'function' ){
+				return await task(...args);	
+			}else{
+				//console.log('bof',args);
+				const ret=await task;
+				//console.log('eof',args);
+				return ret;
 			}
-		} finally {
-			resolve();
-		}
-	};
-};
+        }finally{
+            pendingLock=null;
+            lock.resolve();
+        }
+    }
+}
 
-const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck){/**
+const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck,allowInherited){/**
 		Generates a REST service based on the provided file storage, data set, and validator.
 		@param storageHandler	storage abstraction as described in './storage/file-storage.js',etc...	
 		@param dataset 			initial dataset
@@ -129,7 +135,11 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	console.log(storageHandler.metadata,storageHandler.lastModified);
 	const err412=(req)=>`The storage of "${req.path}" was modified by another user. Refresh and try again.`;
 	const storageCriticalSection=makeCriticalSection();
-	const datasetCriticalSection=makeCriticalSection();
+	const requestCriticalSection=makeCriticalSection();
+	
+	const requestHandler=(middleware)=>{
+		return (req,res,next)=>requestCriticalSection(middleware(req,res,next),req.reqSeqNo);
+	}
 	
 	const lastModified=({//Locally maintained modification timestamp
 		update(useFileStorageTimestamp){
@@ -252,7 +262,6 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	
 	let reqSeqNo=0;
 	const getPathAndQuery=async(req,res,next)=>{
-		await load('ifGenerationNotMatch');
 		req.reqSeqNo=++reqSeqNo;
 		try{
 			let temp=null;
@@ -294,21 +303,22 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 			console.warn(`obj is null or not an object!! can't continue down the path of ${prop}`);
 			return false;
 		};
-		if( ( (prop=='__proto__') || (typeof obj[prop]!='object') ) && !Object.hasOwn(obj,prop)){
+		if( (!Object.hasOwn(obj,prop)) && (!allowInherited || (prop=='__proto__') || (typeof obj[prop]!='object')) ){
 			//console.warn('\x1b[94m','safeGuardProto','\x1b[0m',{obj,prop});
 			Object.defineProperty(obj,prop,{value:undefined,enumerable: true,configurable: true,writable: true});
 		};
 		return true;
 	}
 	
-	router.get('*',getPathAndQuery,async function get(req,res,next){/*
+	router.get('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/*
 			when no query string is provided, a single item identified solely by the url path is returned,
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
 		*/
-		try{		
+		try{
+			await load('ifGenerationNotMatch');			
 			const {path,query}=req[sRestPathAndFilter];
 			//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
-			const dest =path.reduce( (root,resName)=>root && resName && root[resName], dataset );
+			const dest =path.reduce( (root,resName)=>root && resName && (allowInherited||Object.hasOwn(root,resName)||undefined) && root[resName], dataset );
 			logRequest(req,{path,query,dest});
 
 			if((dest??null)===null){
@@ -350,10 +360,10 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			console.log(error);
 			writeStatusAndHeaders(res,500,'Internal Server Error').end();
-		}		
-	});
+		}
+	}));
 	
-	router.delete('*',getPathAndQuery,async function deleteFn(req,res,next){/**
+	router.delete('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
 			The DELETE method requests that the origin server remove the association between the target resource and its current functionality. 
 			In effect, this method is similar to the "rm" command in UNIX.
@@ -400,9 +410,10 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			handleWriteError(error,res,next);
 		}
-	});
+	}));
+	
     let putHandler=null;
-	router.put('*',getPathAndQuery,putHandler=async function put(req,res,next){/**
+	router.put('*',getPathAndQuery,requestHandler(putHandler=async(req,res,next)=>{/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.4 
 				The PUT method requests that the state of the target resource be created or replaced 
 				with the state defined by the representation enclosed in the request message content. 
@@ -475,10 +486,10 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			handleWriteError(error,res,next);
 		};
-	});
+	}));
     
     
-	router.post('*',getPathAndQuery,async function post(req,res,next){/**
+	router.post('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/**
 		As defined in https://www.rfc-editor.org/rfc/rfc9110#section-9.3.3
 		The POST method requests that the target resource process the representation enclosed in the request according to the resource's own specific semantics. 
 			...Creating a new resource that has yet to be identified by the origin server and 
@@ -557,7 +568,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			handleWriteError(error,res,next);
 		}
-	});
+	}));
 	
 	const patchObjectProps=(obj,props)=>{
 		Object.entries(props).forEach(([k,p])=>{
@@ -610,7 +621,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	};
 
 	
-	router.patch('*',getPathAndQuery,async function patch(req,res,next){/**
+	router.patch('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/**
 			patches one or more items
 			when no query string is provided a single item identified solely by the url path is patched,
 				and the method returns the updated item data
@@ -674,9 +685,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			handleWriteError(error,res,next);
 		}
-	});
+	}));
 	
-	router.move('*',getPathAndQuery,async function move(req,res,next){/**
+	router.move('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/**
 			Non-standard
 				change the "id" of the resource
 			
@@ -749,12 +760,13 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		}catch(error){
 			handleWriteError(error,res,next);
 		}
-	});
+	}));
 	router.load=load;
 	router.validate=validate;
 	router.save=save;
 	router.lastModified=lastModified;
 	router.sRestPathAndFilter=sRestPathAndFilter;
+	
 	Object.defineProperty(router,'authorizationCheck',{
 		get() {
 			return authorizationCheck;
@@ -775,10 +787,21 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 			datasetRootPath = value??'';
 		},		
 	});
+	Object.defineProperty(router,'allowInherited',{
+		get() {
+			return allowInherited;
+		},
+		set(value) {
+			if(value){
+				console.warn('allowInherited',value);
+			};
+			allowInherited = !!value;
+		},		
+	});
 	return router;//{validate,load,save,get,head,put,post,patch,move,delete:delete_};
 };
 
-module.exports=async function(storageHandler,datasetValidator,datasetRootPath='',initDataset=null,authorizationCheck=undefined){/**
+module.exports=async function(storageHandler,datasetValidator,datasetRootPath='',initDataset=null,authorizationCheck=undefined,allowInherited=false){/**
 		@param storageHandler	a file storage abstraction as described in './storage.js'	
 		@param datasetValidator	dataset validator function of the form (value)=>dataOk?0:'error string' , or alternatively a jpath value test pattern
 		@return returns the REST service for the dataset
@@ -802,5 +825,5 @@ module.exports=async function(storageHandler,datasetValidator,datasetRootPath=''
 		console.error(error);
 	};
 	//console.log(dataset);
-	return makeJsonRestService(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck);
+	return makeJsonRestService(storageHandler,dataset,datasetValidator,datasetRootPath,authorizationCheck,allowInherited);
 }
