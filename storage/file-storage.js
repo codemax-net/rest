@@ -106,13 +106,19 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
 				};
 				await fs.rename(tempPath,path);		
-				try{
-					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));
-				}catch(e){
-					console.warn(e);
-					await new Promise((tout)=>setTimeout(tout,100));
-					knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
-				};
+				for(let i=0;i<10;i++){
+					try{
+						knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));	
+						break;
+					}catch(e){
+						if(i<9){
+							await new Promise((tout)=>setTimeout(tout,100));
+							console.warn(e);						
+						}else{
+							throw e;
+						}
+					};
+				}
 				knownData=data;//the caller is responsible of treating this data, as we are owning them
 				this.lastModified=new Date();
 			};		
