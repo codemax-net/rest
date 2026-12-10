@@ -35,6 +35,7 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 	let knownGeneration,knownData;
 	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
 	const lockPath = `${path}.lock`;			
+	
 	return ({
 		name:(()=>{
 			return path;
@@ -75,8 +76,27 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 		
 		saveData:async function(data,ifGenerationMatch=true,metadata=undefined){
 			if(ifGenerationMatch && (knownGeneration!==undefined)){
-				await fs.mkdir(lockPath);
-				try {
+				let attempt=0;
+				while(1){
+					try{
+						if(attempt){
+							const delay=attempt<10?attempt**2:(1024+Math.random()*100|0);
+							await new Promise((resolve)=>setTimeout(resolve,delay));
+							//console.log({attempt});
+						};
+						await fs.mkdir(lockPath);
+						break;
+					}catch(e){
+						if(attempt<32){
+							attempt++
+						}else{
+							throw e;
+						}
+					}
+				};
+				//lock aquired - no external tasks will write until we are done
+				//console.log('test',metadata?.seq);
+				try {					
 					let currentGen;
 					try{
 						currentGen = fmtGeneration(await fs.stat(path,{bigint:true}));						 
@@ -96,31 +116,36 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					};
 					await this.saveData(data,false,metadata);
 				}finally{
+					//release lock
 					await fs.rmdir(lockPath);
-				};	
+				};			
 			}else{
+				//console.log('write',metadata?.seq);
 				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
 				await fs.writeFile(tempPath,data,writeopt||{});
 				if(backupFreq){
-					const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
-					await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
+					try{
+						const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
+						await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
+					}catch(e){
+						console.warn('failed to take backup to',path);
+					}
+				}else{
+					try{
+						await fs.rm(tempPath,path);	
+					}catch(e){
+						if(err.code === 'ENOENT'){
+							console.warn(path,'does not exit');
+						}else{
+							throw e;//this is serious.. if we can not delete the file then it means some other process is not compliant with our lock
+						}
+					}
 				};
 				await fs.rename(tempPath,path);		
-				for(let i=0;i<10;i++){
-					try{
-						knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));	
-						break;
-					}catch(e){
-						if(i<9){
-							await new Promise((tout)=>setTimeout(tout,100));
-							console.warn(e);						
-						}else{
-							throw e;
-						}
-					};
-				}
-				knownData=data;//the caller is responsible of treating this data, as we are owning them
-				this.lastModified=new Date();
+				const lastModified=new Date();
+				knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
+				knownData=data;//the caller should not modify anymore this data, as we are owning them
+				this.lastModified=lastModified;
 			};		
 		},
 		
