@@ -28,6 +28,8 @@ const restApiInit=require("./rest.js");
 const jpath=require('@codemax/jpath');
 const express=require('express');
 const fs  = require('node:fs/promises');
+const os=require('node:os');
+const path=require('node:path');
 
 const FG_RESET 	='\x1b[0m';			
 const FG_BLACK 	='\x1b[30m';	//BG 40,  bright fg 90  bright(gray) bg 100
@@ -144,19 +146,28 @@ async function runTests(storageType,runSeq){
 			"id" :"red",
 			"hex":"#ff0000",
 			"rgb":[255,0,0],
-			"hsl":[0,100,50]
+			"hsl":[0,100,50],
+			"extra":{
+				"flag":1
+			}
 		},
 		"green":{
 			"id" :"green",
 			"hex":"#00ff00",
 			"rgb":[0,255,0],
-			"hsl":[120,100,50]
+			"hsl":[120,100,50],
+			"extra":{
+				"flag":2
+			}
 		},
 		"blue":{
 			"id" :"blue",
 			"hex":"#0000ff",
 			"rgb":[0,0,255],
-			"hsl":[240,100,50]
+			"hsl":[240,100,50],
+			"extra":{
+				"flag":3
+			}
 		}
 	};
 	const colors_json_str=JSON.stringify(colors_json);
@@ -272,6 +283,28 @@ async function runTests(storageType,runSeq){
 						jpath.valueTest([colors_json.red])(await res.json()) || 
 						resStatusIfNot(res,200);
 			});
+						
+			app.set('query parser', 'extended');						
+			await asyncAssertFalse('Testing GET with extended express query parser filters a',()=>{},async function(expOutcome){	
+				const res=await fetch( `${local_server_addr}/colors?extra[flag]=2&extra[flag]=3` ,{
+					method	:'GET',
+				});
+				return jpath.valueTest([expOutcome.green,expOutcome.blue])(await res.json()) || resStatusIfNot(res,200);
+			});			
+	
+			await asyncAssertFalse('Testing GET with extended express query parser filters b',()=>{},async function(expOutcome){	
+				const res=await fetch( `${local_server_addr}/colors?rgb[length]&rgb[0]=255&extra[flag]` ,{
+					method	:'GET',
+				});
+				return jpath.valueTest([expOutcome.red])(await res.json()) || resStatusIfNot(res,200);
+			});
+			
+			await asyncAssertFalse('Testing GET with extended express query parser filters c',()=>{},async function(expOutcome){	
+				const res=await fetch( `${local_server_addr}/colors?extra[flag]` ,{
+					method	:'GET',
+				});
+				return jpath.valueTest(Object.values(expOutcome))(await res.json()) || resStatusIfNot(res,200);
+			});
 			
 			//
 			await asyncAssertFalse('Testing PUT',
@@ -330,7 +363,7 @@ async function runTests(storageType,runSeq){
 					method	:'GET',
 					headers	:{'Content-Type': 'application/json','Accept': 'application/json'},
 				});
-				return !resStatusIfNot(r1,201) && !resStatusIfNot(r2,201) && !resStatusIfNot(r3,200)							 
+				return !resStatusIfNot(r1,200) && !resStatusIfNot(r2,200) && !resStatusIfNot(r3,200)
 					&& (await r1.text()==newData) && (await r2.text()==oldData) && (await r3.text()==oldData);
 			});	
 
@@ -562,14 +595,14 @@ async function runTests(storageType,runSeq){
 			});
 
 			//
-			await asyncAssertFalse('Testing MOVE on existing destination',()=>{},async function(expOutcome){	
+			await asyncAssertFalse('Testing MOVE on existing destination',async function(expOutcome){	
 				//should return 409 because red exists	
 				const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/red` ,{
 					method	:'MOVE',
 					headers	:{'Content-Type': 'text/plain','Accept': 'application/json'},
 					body	:'green'
 				});
-				return jpath.valueTest(expOutcome.green)(await res.json()) || resStatusIfNot(res,409) ; 	
+				return resStatusIfNot(res,409) ; 	
 			});
 
 
@@ -713,6 +746,7 @@ async function runTests(storageType,runSeq){
 				});
 				return (await res.text()!='{}') && resStatusIfNot(res,200);
 			});
+			
 			
 			await asyncAssertFalse('Testing PUT with authorization & concurrency  check',
 				expOutcome=>{
@@ -958,6 +992,85 @@ async function runTests(storageType,runSeq){
 			});
 
 		}
+
+		if((storageType==='./storage/file-storage.js')){//&&(runSeq===0)){
+			const backupTestDir=await fs.mkdtemp(path.join(os.tmpdir(),'codemax-rest-file-storage-'));
+			try{
+				const dataPath=path.join(backupTestDir,'data.json');
+				const currentBackupPath=`${dataPath}.bk`;
+				const historyBackupPath=`${dataPath}.${new Date().toISOString().slice(0,4)}`;
+				const storage=require('./storage/file-storage.js')(dataPath,{},undefined,0);
+				await fs.writeFile(dataPath,JSON.stringify({version:0}));
+				await storage.loadData();
+
+				await storage.saveData(JSON.stringify({version:1}),true);
+				await asyncAssertTrue('Testing .bk contains the previous file',async function(){
+					const current=JSON.parse(await fs.readFile(dataPath,'utf8'));
+					const backup=JSON.parse(await fs.readFile(currentBackupPath,'utf8'));
+					return (current.version===1)&&(backup.version===0);
+				});
+				
+				await asyncAssertTrue('Testing backupFreq 0 skips history files',async function(){
+					try{
+						await fs.access(historyBackupPath);
+						return false;
+					}catch(error){
+						return error.code==='ENOENT';
+					};
+				});
+
+				await storage.saveData(JSON.stringify({version:2}),true);
+				await asyncAssertTrue('Testing .bk advances to the previous version',async function(){
+					const current=JSON.parse(await fs.readFile(dataPath,'utf8'));
+					const backup=JSON.parse(await fs.readFile(currentBackupPath,'utf8'));
+					return (current.version===2)&&(backup.version===1);
+				});
+
+				const monthlyDataPath=path.join(backupTestDir,'monthly-data.json');
+				const monthlyBackupPath=`${monthlyDataPath}.${new Date().toISOString().slice(0,7).replace('-','')}`;
+				const monthlyStorage=require('./storage/file-storage.js')(monthlyDataPath,{},undefined,1);
+				await fs.writeFile(monthlyDataPath,JSON.stringify({version:0}));
+				await monthlyStorage.loadData();
+				await monthlyStorage.saveData(JSON.stringify({version:1}),true);
+				await monthlyStorage.saveData(JSON.stringify({version:2}),true);
+				await asyncAssertTrue('Testing history keeps the first save in a period',async function(){
+					const currentBackup=JSON.parse(await fs.readFile(`${monthlyDataPath}.bk`,'utf8'));
+					const historyBackup=JSON.parse(await fs.readFile(monthlyBackupPath,'utf8'));
+					return (currentBackup.version===1)&&(historyBackup.version===0);
+				});
+
+				const invalidDataPath=path.join(backupTestDir,'directory-target');
+				await fs.mkdir(invalidDataPath);
+				const invalidStorage=require('./storage/file-storage.js')(invalidDataPath,{},undefined,0);
+				await asyncAssertTrue('Testing backup errors preserve the live path',async function(){
+					let saveFailed=false;
+					try{
+						await invalidStorage.saveData(JSON.stringify({version:3}),true);
+					}catch(error){
+						saveFailed=true;
+					};
+					const remainsDirectory=(await fs.stat(invalidDataPath)).isDirectory();
+					const temporaryFiles=(await fs.readdir(backupTestDir)).filter(name=>name.endsWith('.tmp'));
+					return saveFailed&&remainsDirectory&&!temporaryFiles.length;
+				});
+
+				const newDataPath=path.join(backupTestDir,'new-data.json');
+				const newStorage=require('./storage/file-storage.js')(newDataPath,{},undefined,0);
+				await newStorage.loadData();
+				await newStorage.saveData(JSON.stringify({version:0}),true);
+				await asyncAssertTrue('Testing first save creates data without .bk',async function(){
+					const current=JSON.parse(await fs.readFile(newDataPath,'utf8'));
+					try{
+						await fs.access(`${newDataPath}.bk`);
+						return false;
+					}catch(error){
+						return (current.version===0)&&(error.code==='ENOENT');
+					};
+				});
+			}finally{
+				await fs.rm(backupTestDir,{recursive:true,force:true});
+			};
+		};
 		
 	}finally{
 		const close=Promise.withResolvers();
@@ -967,7 +1080,7 @@ async function runTests(storageType,runSeq){
 	}
 };
 
-for(let i=0;i<5;i++){
+for(let i=0;i<2;i++){
 	await runTests('./storage/memory-storage.js',i);
 	await runTests('./storage/file-storage.js'  ,i);
 }

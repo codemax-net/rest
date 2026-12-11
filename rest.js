@@ -133,12 +133,12 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		@return an object(not an express router) which implements the CRUD REST operations based on the provided dataset
 	*/
 	console.log(storageHandler.metadata,storageHandler.lastModified);
-	const err412=(req)=>`The storage of "${req.path}" was modified by another user. Refresh and try again.`;
+	const err412=(req)=>`The storage was modified by another user. Refresh and try again.`;
 	const storageCriticalSection=makeCriticalSection();
 	const requestCriticalSection=makeCriticalSection();
 	
 	const requestHandler=(middleware)=>{
-		return (req,res,next)=>requestCriticalSection(middleware(req,res,next),req.reqSeqNo);
+		return (req,res,next)=>requestCriticalSection(()=>middleware(req,res,next));
 	}
 	
 	const lastModified=({//Locally maintained modification timestamp
@@ -246,15 +246,18 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		};
 	}
 	
+	const httpStatus=(code)=>(Number.isInteger(code)&&code>=400&&code<=599)?code:500; 
+
 	const handleWriteError=(error,res,next)=>{
 		if(res.headersSent){
 			return next(error);
 		}
 		console.error(error);
+		const status=httpStatus(error.code);
 		try{
-			writeStatusAndHeaders(res,error.code||500,error.message).end();
+			writeStatusAndHeaders(res,status,status<500?error.message:'Internal Server Error').end();
 		}catch(responseError){
-			return next(responseError);
+			next(responseError);
 		}
 	};
 	
@@ -265,21 +268,39 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		req.reqSeqNo=++reqSeqNo;
 		try{
 			let temp=null;
+			const convertEntry=([n,v])=>{
+				return [n,
+					Array.isArray(v)?
+						jpath.either(...v):   
+					(typeof v==='object')?
+						Object.fromEntries(Object.entries(v).map(convertEntry)):
+					(v==''?
+						(v)=>!v://truish => keep, falshy => reject
+						isNaN(v)||(typeof v=='boolean')?v:+v
+					)
+				]
+			};
 			req[sRestPathAndFilter]={
 				path :((datasetRootPath||'')+(req.path=='/'?'':req.path)).split('/').filter((x,i)=>i||x).map(x=>decodeURIComponent(x)),
-				query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(
-					temp.map(e=>[e[0], Array.isArray(e[1])?jpath.either(...e[1]): (e[1]==''?true:isNaN(e[1])||(typeof e[1]=='boolean')?e[1]:+e[1]) ])
-				),
+				query:!(temp=Object.entries(req.query)).length?null:Object.fromEntries(temp.map(convertEntry))
 			};
-			if(authorizationCheck){
-				authorizationCheck(req,res,next);
-			}else{
-				next();
-			}
+			//console.log(req.query,req[sRestPathAndFilter]);
 		}catch(e){
 			console.error(e.message);
 			writeStatusAndHeaders(res,400, 'Bad request').end();	
-		}
+		};
+		if(authorizationCheck){
+			let authorized=false;
+			authorizationCheck(req,res,(...args)=>{
+				authorized=true;
+				next(...args);
+			});
+			if(!authorized && !res.headersSent){
+				writeStatusAndHeaders(res,401, 'Authorization required').end();	
+			}
+		}else{
+			next();
+		}		
 	};
 	
 	
@@ -310,12 +331,12 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		return true;
 	}
 	
-	router.get('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/*
+	router.get('*',getPathAndQuery,async (req,res,next)=>{/*
 			when no query string is provided, a single item identified solely by the url path is returned,
 			when a query string is provided by the request, it is used as filter and the method returns the list of matching items
-		*/
-		try{
-			await load('ifGenerationNotMatch');			
+		*/		
+		try{	
+			await requestCriticalSection(()=>load('ifGenerationNotMatch'));	
 			const {path,query}=req[sRestPathAndFilter];
 			//get we don't mind if someone want to get the value of a prototype chaing proprety... nothing to hide
 			const dest =path.reduce( (root,resName)=>root && resName && (allowInherited||Object.hasOwn(root,resName)||undefined) && root[resName], dataset );
@@ -326,8 +347,8 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 				return;
 			}
 			if(!req.accepts('application/json')){
-				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'application/json'});
-				res.write('application/json');
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});//report in plain text that
+				res.write('application/json');//we only support application/json
 				res.end();
 				return;
 			};
@@ -361,7 +382,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 			console.log(error);
 			writeStatusAndHeaders(res,500,'Internal Server Error').end();
 		}
-	}));
+	});
 	
 	router.delete('*',getPathAndQuery,requestHandler(async (req,res,next)=>{/**
 			As defined in the rfc https://www.rfc-editor.org/rfc/rfc9110#section-9.3.5
@@ -447,6 +468,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 			let statusCode=201,dest;
 			await applyModification(req,res,async()=>{
 				if(replaceDataset){
+					statusCode=200;
 					return req.body;
 				}else{
 					dest = last && path.reduce((root,resName)=>safeGuardProp(root,resName) && (root[resName]||={}),dataset);
@@ -531,9 +553,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 					return;
 				}else
 				if(Object.hasOwn(dest,req.body.id)){//409 Conflict
-					writeStatusAndHeaders(res,409, 'A resource with this id already exists',{'content-type':'application/json'});
-					res.write(JSON.stringify(dest[req.body.id]));
-					res.end();
+					writeStatusAndHeaders(res,409, 'A resource with this id already exists').end();
 					return;	
 				};
 			};
@@ -709,12 +729,13 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 				return;
 			};		
 			if(!req.accepts('application/json')){//406 Not Acceptable, say to the client we can only respond with application/json
-				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});res.write('application/json');
+				writeStatusAndHeaders(res,406, 'Not Acceptable',{'content-type':'text/plain'});
+				res.write('application/json');
 				res.end();
 				return;
 			};
 			if(!(req.is('text/plain') || req.is('application/json'))){//415 Unsupported Media Type
-				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json;text/plain'});
+				writeStatusAndHeaders(res,415, 'Unsupported Media Type',{'accept': 'application/json, text/plain'});
 				res.end();	
 				return;
 			};
@@ -731,9 +752,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 				return;				
 			}else
 			if(Object.hasOwn(dest,newId)){//409 Conflict
-				writeStatusAndHeaders(res,409, 'A resource with this id already exists',{'content-type':'application/json'});
-				res.write(JSON.stringify(dest[newId]));
-				res.end();
+				writeStatusAndHeaders(res,409, 'A resource with this id already exists',{'content-type':'application/json'}).end();
 				return;	
 			};
 			

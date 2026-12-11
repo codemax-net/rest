@@ -32,9 +32,47 @@ const dateToTimestampStr=(date,backupFreq)=>(date??new Date()).toISOString().sub
 	backupFreq:	0:never, 1:monthly, 2:daily, 3:hour, 4:min, 5:sec
 **/
 module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage	
-	let knownGeneration,knownData;
+	let knownGeneration,knownData,startupChecked=false;
 	const fmtGeneration=(stats)=>`${stats.ino}-${stats.size}-${stats.mtimeNs}`;
 	const lockPath = `${path}.lock`;			
+	
+	/**
+		a lock directory present at startup means a previous writer crashed while holding it.
+		refuse to start, so the admin can confirm no other instance is running and remove it.
+	*/
+	const checkStartupLock=async()=>{
+		const exists=await fs.stat(lockPath).then(()=>true,(err)=>{
+			if(err.code==='ENOENT'){
+				return false;
+			};
+			throw err;
+		});
+		if(exists){
+			throw new Error(`CRITICAL: lock directory ${lockPath} exists. If no other instance is running, remove it and restart.`);
+		};
+	};
+	
+	/**
+		the data is already committed when this runs, so a release failure must not fail the save.
+		a leftover lock is reported loudly and blocks the next start.
+	*/
+	const releaseLock=async()=>{
+		for(let attempt=1;;attempt++){
+			try{
+				await fs.rmdir(lockPath);
+				return;
+			}catch(err){
+				if(err.code==='ENOENT'){
+					return;
+				};
+				if(attempt>=3){
+					console.error(`CRITICAL: could not release ${lockPath} (${err.code}).`);
+					return;
+				};
+				await new Promise((resolve)=>setTimeout(resolve,100*attempt));
+			};
+		};
+	};
 	
 	return ({
 		name:(()=>{
@@ -47,6 +85,10 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 			@return a Buffer with the file data if the file was modified, null depending on ifGenerationNotMatch, undefined if the file doesn't exist
 		*/
 		loadData:async function(ifGenerationNotMatch){
+			if(!startupChecked){
+				await checkStartupLock();
+				startupChecked=true;
+			};
 			const handle = await fs.open(path, 'r').catch((err)=>{
 				if(err.code === 'ENOENT') {//file doesn't exit
 					console.warn('file does not exist',path);
@@ -116,32 +158,61 @@ module.exports=(path,readopt={},writeopt={flag:'w+'},backupFreq=3)=>{//storage
 					};
 					await this.saveData(data,false,metadata);
 				}finally{
-					//release lock
-					await fs.rmdir(lockPath);
+					await releaseLock();
 				};			
 			}else{
 				//console.log('write',metadata?.seq);
-				const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
-				await fs.writeFile(tempPath,data,writeopt||{});
-				if(backupFreq){
+				const tempPath=`${path}.${crypto.randomUUID()}.tmp`;
+				const currentBackupPath=`${path}.bk`;
+				const currentBackupTempPath=`${currentBackupPath}.${crypto.randomUUID()}.tmp`;
+				const historyBackupPath=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
+				const historyBackupTempPath=`${historyBackupPath}.${crypto.randomUUID()}.tmp`;
+				try{
+					await fs.writeFile(tempPath,data,writeopt||{});
+					let currentFileExists=false;
 					try{
-						const bkname=`${path}.${dateToTimestampStr(new Date(),backupFreq)}`;
-						await fs.rename(path,bkname).catch(err=>console.warn('cannot make backup ',bkname));
-					}catch(e){
-						console.warn('failed to take backup to',path);
-					}
-				}else{
-					try{
-						await fs.rm(tempPath,path);	
-					}catch(e){
-						if(err.code === 'ENOENT'){
-							console.warn(path,'does not exit');
-						}else{
-							throw e;//this is serious.. if we can not delete the file then it means some other process is not compliant with our lock
-						}
-					}
+						await fs.copyFile(path,currentBackupTempPath);
+						currentFileExists=true;
+					}catch(error){
+						if(error.code!=='ENOENT'){
+							throw error;
+						};
+					};
+					if(currentFileExists){
+						await fs.rename(currentBackupTempPath,currentBackupPath);
+						if(backupFreq>0){
+							let historyBackupExists=false;
+							try{
+								await fs.access(historyBackupPath);
+								historyBackupExists=true;
+							}catch(error){
+								if(error.code!=='ENOENT'){
+									throw error;
+								};
+							};
+							if(!historyBackupExists){
+								await fs.copyFile(currentBackupPath,historyBackupTempPath);
+								try{
+									await fs.link(historyBackupTempPath,historyBackupPath);
+								}catch(error){
+									if(error.code!=='EEXIST'){
+										throw error;
+									};
+								};
+								await fs.rm(historyBackupTempPath,{force:true});
+							};
+						};
+					};
+					await fs.rename(tempPath,path);
+				}catch(error){
+					await Promise.all([
+						fs.rm(tempPath,{force:true}).catch(()=>{}),
+						fs.rm(currentBackupTempPath,{force:true}).catch(()=>{}),
+						fs.rm(historyBackupTempPath,{force:true}).catch(()=>{}),
+					]);
+					throw error;
 				};
-				await fs.rename(tempPath,path);		
+
 				const lastModified=new Date();
 				knownGeneration=fmtGeneration(await fs.stat(path,{bigint:true}));					
 				knownData=data;//the caller should not modify anymore this data, as we are owning them
