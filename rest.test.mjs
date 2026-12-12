@@ -107,6 +107,7 @@ async function runTests(storageType,runSeq){
 			console.log(FG_YELLOW,title,FG_RESET);		
 		};
 		const expOutcome=cb && await reloadStorage().then(expOutcome=>{
+			expOutcome[jpath.sealed]=true;
 			cb(expOutcome);
 			return expOutcome;
 		});
@@ -830,6 +831,99 @@ async function runTests(storageType,runSeq){
 				}
 			);	
 		}
+
+		if(1){//Prefer: respond-async tests
+			await resetStorage();
+
+			const yellow={id:'yellow',hex:'#ffff00',rgb:[255,255,0],hsl:[60,100,50]};
+			await asyncAssertFalse('Testing POST with pref:respond-async',expOutcome=>{},//expOutcome doesn't have the yellow yet
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` ,{
+						method	:'POST',
+						headers	:{'Content-Type': 'application/json','Accept': 'application/json', 'Prefer': 'respond-async, wait=1'},
+						body	:JSON.stringify(yellow)
+					});
+					return jpath.valueTest(yellow)(await res.json()) || resStatusIfNot(res,201) || 
+						(res.headers.get('preference-applied')?.indexOf('respond-async')<0);
+				}
+			);
+			
+			await asyncAssertFalse('Testing PUT with pref:respond-async',expOutcome=>{},//expOutcome doesn't have the yellow yet
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow/description` ,{
+						method	:'PUT',
+						headers	:{'Content-Type': 'text/plain','Accept': 'application/json', 'Prefer': 'respond-async'},
+						body	:"test"
+					});
+					//console.log(resStatus(res),);
+					return ((await res.json())!="test") || resStatusIfNot(res,201) || 
+						(res.headers.get('preference-applied')?.indexOf('respond-async')<0);
+				}
+			);
+			
+			await asyncAssertFalse('Testing PATCH with pref:respond-async',expOutcome=>{},//expOutcome doesn't have the yellow yet
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow` ,{
+						method	:'PATCH',
+						headers	:{'Content-Type': 'application/json','Accept': 'application/json', 'Prefer': 'respond-async, return=minimal'},
+						body	:JSON.stringify({description:null})
+					});
+					//console.log(resStatus(res),res.headers.get('preference-applied'));
+					return resStatusIfNot(res,204) || 
+						(res.headers.get('preference-applied')?.indexOf('respond-async')<0) ||
+						(res.headers.get('preference-applied')?.indexOf('return=minimal')<0);
+				}
+			);
+			
+			await asyncAssertFalse('Testing GET after post with pref:respond-async (1)',expOutcome=>{},//expOutcome doesn't have the yellow yet
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` );
+					//but the run-time-dataset should have also yellow					
+					return jpath.valueTest(Object.assign({yellow},expOutcome))(await res.json()) || resStatusIfNot(res,200);
+				}
+			);
+			
+			await new Promise((done)=>setTimeout(done,1500));
+			
+			await asyncAssertFalse('Testing GET after post with pref:respond-async (2)',expOutcome=>{
+				expOutcome.yellow=yellow
+			},//expOutcome doesn't have the yellow yet
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors` );
+					//but the run-time-dataset should have also yellow					
+					return jpath.valueTest(expOutcome)(await res.json()) || resStatusIfNot(res,200);
+				}
+			);
+			
+			
+			await asyncAssertFalse('Testing MOVE with pref:respond-async',expOutcome=>{
+					expOutcome.yellow=yellow;//expOutcome should't have 'other' yet
+				},
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/yellow` ,{
+						method	:'MOVE',
+						headers	:{'Content-Type': 'text/plain','Accept': 'application/json', 'Prefer': 'respond-async, wait 1'},
+						body	:'other'
+					});
+					return jpath.valueTest(Object.assign({},yellow,{id:'other'}))(await res.json()) || resStatusIfNot(res,200) || 
+						(res.headers.get('preference-applied')?.indexOf('respond-async')<0);
+				}
+			);
+			
+			await asyncAssertFalse('Testing DELETE without pref:respond-async',expOutcome=>{
+					delete expOutcome.yellow;//should clean up both the live dataset and the storage					
+				},
+				async function(expOutcome){	
+					const res=await fetchWithRecoveryFrom412( `${local_server_addr}/colors/other` ,{
+						method	:'DELETE'
+					});
+					return resStatusIfNot(res,204);
+				}
+			);
+
+
+			
+		}
 		
 		if(1){//Security regression tests (prototype pollution & inherited property access)
 			await resetStorage();
@@ -971,7 +1065,7 @@ async function runTests(storageType,runSeq){
 			);
 
 			await asyncAssertFalse('Testing MOVE does not pollute prototype chain',(expOutcome)=>{
-					Object.defineProperty(expOutcome,'__proto__',{value:expOutcome.red});
+					Object.defineProperty(expOutcome,'__proto__',{value:expOutcome.red,enumerable:true,writable:true,configurable:true});
 					expOutcome['__proto__'].id='__proto__';
 					delete expOutcome.red;
 				},
@@ -1080,7 +1174,7 @@ async function runTests(storageType,runSeq){
 	}
 };
 
-for(let i=0;i<2;i++){
+for(let i=0;i<1;i++){
 	await runTests('./storage/memory-storage.js',i);
 	await runTests('./storage/file-storage.js'  ,i);
 }

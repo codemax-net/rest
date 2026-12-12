@@ -100,13 +100,23 @@ PATCH with a non-object body, including `null`, follows PUT behavior. A top-leve
 
 ## Responses and conditional writes
 
-Mutation responses include the stored value when the method returns a representation. GET, PUT, POST, and PATCH support `Prefer: return=minimal`. A minimal response has no body and includes `Preference-Applied: return=minimal`. Status and `Location` behavior depends on the method. HEAD, DELETE, and MOVE do not use this preference.
+Mutation responses include the stored value when the method returns a representation. GET, PUT, POST, and PATCH support `Prefer: return=minimal`.
+A minimal response has no body and includes `Preference-Applied: return=minimal`. Status and `Location` behavior depends on the method. HEAD, DELETE, and MOVE do not use this preference.
 
 Successful operations include `Last-Modified` and `x-fs-last-modified` headers when applicable. A storage adapter may provide `lastModified`, which the router exposes as `x-original-date` on reads and uses to initialize its modification timestamp.
 
 Clients may send `If-Unmodified-Since` with a write. The router returns `412 Precondition Failed` when the supplied date is equal to or earlier than its current modification timestamp. Because HTTP dates have one-second precision and the timestamp belongs to the whole router, an unchanged resource or a change to another resource can still cause this response. The router also passes a conditional-write flag to the storage adapter. If the adapter detects a generation conflict and throws an error with `code: 412`, the router reloads the dataset and returns the conflict.
 
 Each router serializes its mutations, including the storage save. GET reloads storage under the same lock, then reads the in-memory dataset without holding it. A GET that overlaps a mutation may observe the mutation before it is saved. If the mutation later fails, the router restores the prior dataset. Clients that require the latest committed state should retry after a failed or overlapping write.
+
+Mutation requests may include `Prefer: respond-async` to defer persistence. 
+The router applies the change to its in-memory dataset and sends the usual method-specific response with the header `Preference-Applied: respond-async` set without waiting for the storage save. 
+The first request without a positive `wait` preference schedules a save after 30 seconds. 
+Further requests without a positive `wait` reuse that pending deadline. 
+A positive `wait=<seconds>` preference resets the pending save delay. 
+Reads through the same router see the in-memory change during this interval, while other processes and restarts may still see the previous stored dataset.
+A deferred save failure is logged after the response has already been sent.
+A later async mutation can schedule another save.
 
 ## Storage adapters
 

@@ -74,14 +74,24 @@ const writeStatusAndHeaders=(res,code,phrase,headers)=>{
 		return;
 	}
 	//console.log(code,typeof phrase);
+	if((typeof phrase==='object') && !headers){
+		headers=phrase;
+		phrase=undefined;
+	}else
 	if(typeof phrase == 'string'){
 		headers=Object.assign({},headers,{'x-status-phrase':phrase})
+	};
+	
+	if(headers){
+		for (const [name, value] of Object.entries(headers)) {
+			res.append(name, value);			
+		}	
 	};
 	/*
 		when phrase is an object and headers is undefined, writeHead treats the phrase as object, 
 		so we can still say writeStatusAndHeaders(res,200,{myheader:'myvalue'})
 	*/
-	res.writeHead(code,phrase,headers);
+	res.writeHead(code,phrase);
 	return res;
 };
 
@@ -98,8 +108,8 @@ const HTTPError=function(code,message){
 };
 
 const makeCriticalSection=()=>{
-    let pendingLock;
-    return async(task,...args)=>{
+    let pendingLock;    
+    return async(task,...args)=>{		
         const lock=Promise.withResolvers();
         do{
             await pendingLock?.promise;
@@ -108,14 +118,7 @@ const makeCriticalSection=()=>{
             }
         }while(pendingLock!=lock);    
         try{
-            if(typeof task === 'function' ){
-				return await task(...args);	
-			}else{
-				//console.log('bof',args);
-				const ret=await task;
-				//console.log('eof',args);
-				return ret;
-			}
+            return await task(...args);				
         }finally{
             pendingLock=null;
             lock.resolve();
@@ -138,7 +141,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	const requestCriticalSection=makeCriticalSection();
 	
 	const requestHandler=(middleware)=>{
-		return (req,res,next)=>requestCriticalSection(()=>middleware(req,res,next));
+		return (req,res,next)=>requestCriticalSection(middleware,req,res,next);//()=>middleware(req,res,next));
 	}
 	
 	const lastModified=({//Locally maintained modification timestamp
@@ -203,6 +206,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		return dataset;
 	};
 	
+	let pendingDeferredModTout;	
 	const saveData=async function(metadata){/**
 			Attempts to save the data to the file storage.
 			*note the storageHandler is responsible to raise an error with code 412 if the file was modified by another process
@@ -211,7 +215,12 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 		await storageCriticalSection(async()=>{
 			//console.log('bof',metadata.seq);
 			//we assume the dataset is validated
-			await storageHandler.saveData(new_data,'ifGenerationMatch',metadata);	
+			try{
+				await storageHandler.saveData(new_data,'ifGenerationMatch',metadata);	
+			}finally{
+				clearTimeout(pendingDeferredModTout);
+				pendingDeferredModTout=undefined;
+			}
 			//console.log('eof',metadata.seq);			
 		});
 	};
@@ -222,6 +231,7 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	};
 	
 	const sNoValidationNeeded=Symbol('dataset validation done by mod');
+
 	const applyModification=async(req,res,mod)=>{
 		//if the following lines fail, we better hang the server/ exit the process because something is seriously wrong
 		const backupDataset=structuredClone(dataset);
@@ -234,8 +244,32 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 				};
 				validate('invalid data',req);
 			};
-			await saveData(getMetadata(req));//sucessive loads should leave our dataset the same (the storage would return null)
+			if(reqPrefersRespondAsync(req)){
+				const prefs=parsePreferHeader(req);				
+				const wait=(isFinite(prefs.wait)&&(prefs.wait>0))?+prefs.wait:false;
+				//console.log('reqPrefersRespondAsync wait:',wait);
+				if(!wait && pendingDeferredModTout){
+					//console.log('reqPrefersRespondAsync wait existing deferred write timeout');
+				}else{
+					const metadata=getMetadata(req);									
+					clearTimeout(pendingDeferredModTout);	
+					pendingDeferredModTout=setTimeout(()=>{
+						requestCriticalSection(async()=>{
+							//console.log('deferred mod timeout fired',metadata);
+							try{
+								await saveData(metadata);
+							}catch(e){
+								console.error("deferred mod error",e);
+							};
+						});
+					},(wait||30)*1000);	
+				};
+				res.set({'Preference-Applied':'respond-async'});				
+			}else{
+				await saveData(getMetadata(req));//sucessive loads should leave our dataset the same (the storage would return null)				
+			}
 			lastModified.update();		
+			
 		}catch(error){
 			//console.log('recovering from error:',error.code,error.message);	
 			dataset=backupDataset;//no need for revalidation, we assume the backupDataset is valid
@@ -267,6 +301,9 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	const getPathAndQuery=async(req,res,next)=>{
 		req.reqSeqNo=++reqSeqNo;
 		try{
+			if(req.method!='GET'){
+				await load('ifGenerationNotMatch');	
+			};
 			let temp=null;
 			const convertEntry=([n,v])=>{
 				return [n,
@@ -315,10 +352,28 @@ const makeJsonRestService=function(storageHandler,dataset,datasetValidator,datas
 	//REST methods
 	const router=express.Router();
     
-    const parsePreferHeader=(prefer)=>Object.fromEntries((prefer||'').split(/,\s*/).map(p=>p.split(/=\s*/)).filter(x=>x[0]));
-    const reqPrefersMinimal=(req,prefer=req.get('prefer'))=>{
-        return prefer && (parsePreferHeader(prefer).return=='minimal')
-    };	
+	const sParsedPreferHeaderObj=Symbol();
+	const sParsedPreferHeaderVal=Symbol();
+    const parsePreferHeader=(req)=>{
+		const prefer=req.get('prefer');
+		if(!prefer){
+			return;
+		};
+		if(req[sParsedPreferHeaderVal]===prefer){
+			return req[sParsedPreferHeaderObj];
+		};
+		req[sParsedPreferHeaderObj]=Object.fromEntries((prefer||'').split(/,\s*/).map(p=>p.split(/=\s*/)).filter(x=>x[0]));	
+		req[sParsedPreferHeaderVal]=prefer;
+		return req[sParsedPreferHeaderObj];
+	}
+	
+    const reqPrefersMinimal=(req)=>{
+        return parsePreferHeader(req)?.return=='minimal';
+    };
+	const reqPrefersRespondAsync=(req)=>{
+		const prefs=parsePreferHeader(req);
+		return prefs && Object.hasOwn(prefs,'respond-async');
+    };
 	const safeGuardProp=(obj,prop)=>{
 		if(!obj || (typeof obj != 'object')){
 			console.warn(`obj is null or not an object!! can't continue down the path of ${prop}`);
